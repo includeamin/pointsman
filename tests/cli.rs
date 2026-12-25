@@ -14,6 +14,19 @@ fn reports_its_version() {
     );
 }
 
+#[test]
+fn help_prints_the_usage_to_stdout() {
+    for flag in ["--help", "-h"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pointsman"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{flag}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("usage: pointsman "));
+        assert!(out.stderr.is_empty(), "{flag}");
+    }
+}
+
 fn check(name: &str, contents: &str) -> std::process::Output {
     let path = std::env::temp_dir().join(format!("pointsman-{name}-{}", std::process::id()));
     std::fs::write(&path, contents).unwrap();

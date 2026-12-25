@@ -14,6 +14,8 @@ use pointsman::log::{Log, Options};
 use pointsman::metrics;
 use pointsman::server::Server;
 
+const USAGE: &str = "usage: pointsman run [--drop-removed] <config.yaml> | pointsman check <config.yaml> | pointsman --version | pointsman --help";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -22,11 +24,15 @@ fn main() -> ExitCode {
             println!("pointsman {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        ["--help" | "-h"] => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
         ["check", path] => check(path),
         ["run", path] => run(path, false),
         ["run", "--drop-removed", path] => run(path, true),
         _ => {
-            eprintln!("usage: pointsman run [--drop-removed] <config.yaml> | pointsman check <config.yaml> | pointsman --version");
+            eprintln!("{USAGE}");
             ExitCode::from(2)
         }
     }
