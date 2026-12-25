@@ -8,13 +8,14 @@ pub const INGEST: &str = "pointsman_ingest_requests_total";
 pub const DELIVERIES: &str = "pointsman_deliveries_total";
 pub const DEAD_LETTERED: &str = "pointsman_dead_lettered_total";
 pub const DROPPED: &str = "pointsman_dropped_total";
+pub const DISCARDED: &str = "pointsman_dead_letters_discarded_total";
 pub const RELOADS: &str = "pointsman_config_reloads_total";
 pub const RETRIES_PENDING: &str = "pointsman_retries_pending";
 pub const UNREAD: &str = "pointsman_unread_records";
 pub const DISK_USED: &str = "pointsman_disk_used_bytes";
 pub const DISK_LIMIT: &str = "pointsman_disk_limit_bytes";
 
-const HELP: [(&str, &str, &str); 9] = [
+const HELP: [(&str, &str, &str); 10] = [
     (
         INGEST,
         "counter",
@@ -31,6 +32,11 @@ const HELP: [(&str, &str, &str); 9] = [
         "Events given up on and written to a dead-letter file.",
     ),
     (DROPPED, "counter", "Events given up on and discarded."),
+    (
+        DISCARDED,
+        "counter",
+        "Dead letters removed to stay within their size limit.",
+    ),
     (RELOADS, "counter", "Config reloads, applied or refused."),
     (
         RETRIES_PENDING,

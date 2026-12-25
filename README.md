@@ -40,7 +40,9 @@ without a token, so limit who can reach that address. `SIGTERM` stops it cleanly
 
 **Watch the retry settings:** by default an event is given up on after 25 attempts, which span
 about an hour. Raise `retry.max_attempts` to ride out longer outages. Events given up on are
-written to `dead/<destination>.jsonl`, and nothing replays them yet.
+written to `dead/<destination>.jsonl`, and nothing replays them yet. These files grow until
+`max_disk` is reached unless you set `dead_letter_max_size`, which **discards the oldest** to
+stay under it.
 
 A sketch of the configuration (see [pointsman.example.yaml](pointsman.example.yaml)):
 

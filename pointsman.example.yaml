@@ -13,6 +13,7 @@ defaults:                    # per destination, overridable
   timeout: 5s
   retry: { max_attempts: 25, backoff: 500ms, max_backoff: 5m }
   on_failure: dead_letter    # or: drop
+  # dead_letter_max_size: 100MiB  # per destination; the oldest letters are discarded
 destinations:
   billing: { url: "http://billing:8000/events" }
   audit:

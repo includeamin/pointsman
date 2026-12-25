@@ -1,8 +1,7 @@
 # pointsman design
 
 Status: **in progress**. Milestones 1 to 4 are built: events are received,
-stored and delivered. Of milestone 5, reload, metrics, health and clean shutdown are built; the
-dead-letter size limit and an image are not.
+stored and delivered. Of milestone 5, everything but the image is built.
 
 A single binary that receives CloudEvents over HTTP, routes them by their attributes and
 delivers them. Where reliability conflicts with speed or footprint, reliability wins.
@@ -81,12 +80,14 @@ Giving up, then or after `max_attempts`, means dead-lettering the event, or drop
 - A dead letter is one line of JSON in `dead/<destination>.jsonl`: time, reason, attempts,
   content mode, attributes and the body in base64.
 - Retry journals and dead letters count towards `max_disk`.
-- `dead_letter_max_size` (milestone 5; per destination or under `defaults`, unset by default)
+- `dead_letter_max_size` (per destination or under `defaults`, unset by default)
   limits a destination's dead letters, so one broken receiver can't take the space they all
   share. The letters are kept in two files of up to half the limit each: `<destination>.jsonl`
   and `<destination>.old.jsonl`. When the first is full it replaces the second, **discarding the
   oldest letters**, and the number discarded is logged and counted in `/metrics`. A limit under
-  four times `max_event_size` is rejected. It does not limit the log or retry journals.
+  four times `max_event_size` is rejected. A letter bigger than half the limit, which large
+  headers can make, gets a file to itself. A limit lowered by a reload takes effect as the files
+  turn over. It does not limit the log or retry journals.
 - Cursors are saved every 200 ms, so a crash re-sends what was delivered since.
 - Startup is refused if a destination with pending events is missing from the config;
   `--drop-removed` starts anyway and dead-letters them.
@@ -153,7 +154,7 @@ once it has read the same for a second.
 - `GET /healthz` answers while the process runs. `GET /readyz` is `503` when there may be no room
   on disk for the next event.
 - `GET /metrics`, in the Prometheus format: requests by status, delivery attempts by result,
-  dead-lettered and dropped events, retries pending, records unread, disk used and reloads.
+  dead-lettered and dropped events, discarded dead letters, retries pending, records unread, disk used and reloads.
 - These three need no token and are served on the same address as `/events`, so limit who can
   reach it.
 - On `SIGTERM` or `SIGINT` it stops accepting, finishes requests and deliveries in progress,

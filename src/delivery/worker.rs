@@ -35,10 +35,12 @@ impl Store {
         self.journal.bytes() + self.dead.bytes()
     }
 
-    fn commit(&mut self) -> io::Result<()> {
+    /// Returns how many dead letters were discarded to stay within `limit`.
+    fn commit(&mut self, limit: Option<u64>) -> io::Result<u64> {
         // Dead letters first: an event leaves the journal only once it is written.
-        self.dead.commit()?;
-        self.journal.commit()
+        let discarded = self.dead.commit(limit)?;
+        self.journal.commit()?;
+        Ok(discarded)
     }
 }
 
@@ -121,6 +123,7 @@ impl Worker {
         }
         log.metrics().add(metrics::DEAD_LETTERED, &labels, 0);
         log.metrics().add(metrics::DROPPED, &labels, 0);
+        log.metrics().add(metrics::DISCARDED, &labels, 0);
         Self {
             waiting,
             stopping,
@@ -335,13 +338,23 @@ impl Worker {
         }
 
         let mut store = self.store.take().expect("not being written");
+        let limit = destination.dead_letter_max_size;
         let (store, written) = spawn_blocking(move || {
-            let written = store.commit();
+            let written = store.commit(limit);
             (store, written)
         })
         .await
         .map_err(task)?;
-        written?;
+        let discarded = written?;
+        if discarded > 0 {
+            eprintln!(
+                "warning: discarded the {discarded} oldest dead letters of `{}`",
+                self.name
+            );
+            self.log
+                .metrics()
+                .add(metrics::DISCARDED, &labels, discarded);
+        }
         self.count(store.bytes());
         self.waiting.store(store.journal.len(), Ordering::Release);
         let pending = store.journal.len() as u64;

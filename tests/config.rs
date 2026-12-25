@@ -261,3 +261,40 @@ fn headers_that_frame_the_request_cannot_be_set() {
         );
     }
 }
+
+#[test]
+fn dead_letters_have_no_size_limit_unless_one_is_set() {
+    assert_eq!(
+        ok(MINIMAL).destinations["billing"].dead_letter_max_size,
+        None
+    );
+    let config = ok("
+defaults: { dead_letter_max_size: 1MiB }
+destinations:
+  a: { url: 'http://a' }
+  b: { url: 'http://b', dead_letter_max_size: 2MiB }
+routes: [{ match: {}, to: [a, b] }]
+");
+    assert_eq!(config.destinations["a"].dead_letter_max_size, Some(1 << 20));
+    assert_eq!(config.destinations["b"].dead_letter_max_size, Some(2 << 20));
+}
+
+#[test]
+fn a_dead_letter_limit_must_hold_a_few_of_the_largest_events() {
+    let yaml = |limit: &str| {
+        format!(
+            "server: {{ max_event_size: 10KiB }}\ndestinations:\n  \
+             a: {{ url: 'http://a', dead_letter_max_size: {limit} }}\nroutes: []\n"
+        )
+    };
+    assert_eq!(
+        ok(&yaml("40KiB")).destinations["a"].dead_letter_max_size,
+        Some(40 << 10)
+    );
+    let problems = load(&yaml("39KiB"), &|_| None).unwrap_err().to_string();
+    assert!(
+        problems.contains("destinations.a.dead_letter_max_size")
+            && problems.contains("max_event_size"),
+        "{problems}"
+    );
+}

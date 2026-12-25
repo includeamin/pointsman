@@ -67,7 +67,11 @@ pub fn start(config: Arc<Live<Config>>, log: Arc<Log>, drop_removed: bool) -> io
     }
     // Dead letters of destinations no longer configured still take up space.
     let mut retired = BTreeMap::new();
-    for name in names_in(&files.dead, ".jsonl")? {
+    let letters: BTreeSet<String> = names_in(&files.dead, ".jsonl")?
+        .into_iter()
+        .map(|name| name.strip_suffix(".old").map_or(name.clone(), String::from))
+        .collect();
+    for name in letters {
         if !current.destinations.contains_key(&name) {
             let bytes = DeadLetters::open(files.letters(&name))?.bytes();
             log.count_other_files(0, bytes);
@@ -319,7 +323,7 @@ fn check_removed(config: &Config, log: &Log, files: &Files, drop: bool) -> io::R
                 let dead = letters.get_mut(name).expect("just inserted");
                 dead.add(&record, 0, REMOVED);
                 // Written as they come, to keep memory flat however many there are.
-                dead.commit()?;
+                dead.commit(None)?;
             }
         }
     }
@@ -341,7 +345,7 @@ fn check_removed(config: &Config, log: &Log, files: &Files, drop: bool) -> io::R
             store.dead.add(&decode(&due.record)?, due.attempts, REMOVED);
             store.journal.done(due.id);
         }
-        store.dead.commit()?;
+        store.dead.commit(None)?;
         fs::remove_file(files.journal(name))?;
         sync_dir(&files.retry)?;
     }

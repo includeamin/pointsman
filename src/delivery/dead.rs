@@ -1,9 +1,12 @@
 //! Events that will not be tried again, one JSON object to a line.
+//!
+//! With a size limit they are kept in two files of up to half of it each. When the current one is
+//! full it replaces the older one, and the letters that one held are discarded.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use base64::prelude::{Engine, BASE64_STANDARD};
@@ -58,27 +61,91 @@ impl DeadLetters {
         self.staged.push(b'\n');
     }
 
-    pub(super) fn commit(&mut self) -> io::Result<()> {
-        if self.staged.is_empty() {
-            return Ok(());
+    /// Writes the staged letters, keeping the files within `limit` bytes. Returns how many
+    /// of the oldest letters that discarded.
+    pub(super) fn commit(&mut self, limit: Option<u64>) -> io::Result<u64> {
+        let half = limit.map_or(u64::MAX, |limit| limit / 2);
+        let mut size = size(&self.path);
+        let mut discarded = 0;
+        let mut written = 0;
+        while written < self.staged.len() {
+            // As many whole lines as still fit. One too big for any file gets one to itself.
+            let mut end = written;
+            for line in self.staged[written..].split_inclusive(|&byte| byte == b'\n') {
+                let fits = size + (end - written + line.len()) as u64 <= half;
+                if !fits && (size > 0 || end > written) {
+                    break;
+                }
+                end += line.len();
+            }
+            if end == written {
+                discarded += self.rotate()?;
+                size = 0;
+                continue;
+            }
+            self.append(&self.staged[written..end])?;
+            size += (end - written) as u64;
+            written = end;
         }
+        self.staged.clear();
+        Ok(discarded)
+    }
+
+    fn append(&self, lines: &[u8]) -> io::Result<()> {
         // Opened each time, so that an operator may move the file away.
         let new = !self.path.exists();
         let mut file = OpenOptions::new()
             .append(true)
             .create(true)
             .open(&self.path)?;
-        file.write_all(&self.staged)?;
+        file.write_all(lines)?;
         file.sync_data()?;
         if new {
-            sync_dir(self.path.parent().expect("the file is in a directory"))?;
+            sync_dir(self.directory())?;
         }
-        self.staged.clear();
         Ok(())
     }
 
+    /// Makes the current file the older one, returning how many letters the old one held.
+    fn rotate(&self) -> io::Result<u64> {
+        let older = older(&self.path);
+        let discarded = match File::open(&older) {
+            Ok(file) => count_lines(file)?,
+            Err(problem) if problem.kind() == io::ErrorKind::NotFound => 0,
+            Err(problem) => return Err(problem),
+        };
+        fs::rename(&self.path, older)?;
+        sync_dir(self.directory())?;
+        Ok(discarded)
+    }
+
+    fn directory(&self) -> &Path {
+        self.path.parent().expect("the file is in a directory")
+    }
+
     pub(super) fn bytes(&self) -> u64 {
-        fs::metadata(&self.path).map_or(0, |file| file.len())
+        size(&self.path) + size(&older(&self.path))
+    }
+}
+
+/// Where the letters of `path` go when it is full.
+fn older(path: &Path) -> PathBuf {
+    path.with_extension("old.jsonl")
+}
+
+fn size(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |file| file.len())
+}
+
+fn count_lines(mut file: File) -> io::Result<u64> {
+    let mut chunk = [0; 4096];
+    let mut lines = 0;
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(lines);
+        }
+        lines += chunk[..read].iter().filter(|&&byte| byte == b'\n').count() as u64;
     }
 }
 

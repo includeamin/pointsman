@@ -46,6 +46,8 @@ pub struct Destination {
     pub timeout: Duration,
     pub retry: Retry,
     pub on_failure: OnFailure,
+    /// The most bytes its dead letters may take. The oldest are discarded to stay under it.
+    pub dead_letter_max_size: Option<u64>,
     pub headers: BTreeMap<String, String>,
 }
 
@@ -123,6 +125,7 @@ struct Overrides {
     #[serde(default)]
     retry: RetryFile,
     on_failure: Option<OnFailure>,
+    dead_letter_max_size: Option<String>,
 }
 
 // `Overrides` again plus `url` and `headers`: serde cannot combine `flatten` with
@@ -136,6 +139,7 @@ struct DestinationFile {
     #[serde(default)]
     retry: RetryFile,
     on_failure: Option<OnFailure>,
+    dead_letter_max_size: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
 }
@@ -170,6 +174,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     let mut check = Check {
         env,
         errors: Vec::new(),
+        smallest_limit: 0,
     };
 
     let server = check.server(file.server);
@@ -184,7 +189,12 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
             max_backoff: Duration::from_secs(300),
         },
         on_failure: OnFailure::DeadLetter,
+        dead_letter_max_size: None,
     };
+    // Each of the two files of dead letters is half the limit and must hold at least two.
+    check.smallest_limit = server
+        .as_ref()
+        .map_or(0, |server| server.max_event_size.saturating_mul(4));
     let defaults = check.settings("defaults", file.defaults, builtin);
 
     if file.destinations.is_empty() {
@@ -245,11 +255,14 @@ struct Settings {
     timeout: Duration,
     retry: Retry,
     on_failure: OnFailure,
+    dead_letter_max_size: Option<u64>,
 }
 
 struct Check<'a> {
     env: &'a dyn Fn(&str) -> Option<String>,
     errors: Vec<String>,
+    /// The least `dead_letter_max_size` that can be set.
+    smallest_limit: u64,
 }
 
 impl Check<'_> {
@@ -365,7 +378,21 @@ impl Check<'_> {
         if backoff > max_backoff {
             self.fail(&field, "must not be shorter than backoff");
         }
+        let field = format!("{at}.dead_letter_max_size");
+        // Inherited values were checked where they were written.
+        let dead_letter_max_size = match raw.dead_letter_max_size {
+            None => base.dead_letter_max_size,
+            Some(value) => {
+                let limit = self.value(&field, Some(value), u64::MAX, size);
+                if limit < self.smallest_limit {
+                    let problem = "must be at least four times server.max_event_size";
+                    self.fail(&field, problem);
+                }
+                Some(limit)
+            }
+        };
         Settings {
+            dead_letter_max_size,
             concurrency,
             timeout,
             retry: Retry {
@@ -397,6 +424,7 @@ impl Check<'_> {
             timeout: raw.timeout,
             retry: raw.retry,
             on_failure: raw.on_failure,
+            dead_letter_max_size: raw.dead_letter_max_size,
         };
         let settings = self.settings(&at, overrides, defaults);
         let mut headers = BTreeMap::new();
@@ -461,6 +489,7 @@ impl Check<'_> {
             timeout: settings.timeout,
             retry: settings.retry,
             on_failure: settings.on_failure,
+            dead_letter_max_size: settings.dead_letter_max_size,
             headers,
         })
     }
