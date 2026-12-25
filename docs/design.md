@@ -10,8 +10,9 @@ delivers them. Where reliability conflicts with speed or footprint, reliability 
 disk.
 
 **Guarantees:** an event answered `202` reaches every matched destination or its dead-letter
-file. Delivery is at least once, so receivers deduplicate on `source` + `id`. Losing the disk
-loses events.
+file, unless the config says to discard it (`on_failure: drop`, or a dead-letter size limit).
+Delivery is at least once, so receivers deduplicate on `source` + `id`. Losing the disk loses
+events.
 
 ## Flow
 
@@ -79,6 +80,12 @@ Giving up, then or after `max_attempts`, means dead-lettering the event, or drop
 - A dead letter is one line of JSON in `dead/<destination>.jsonl`: time, reason, attempts,
   content mode, attributes and the body in base64.
 - Retry journals and dead letters count towards `max_disk`.
+- `dead_letter_max_size` (milestone 5; per destination or under `defaults`, unset by default)
+  limits a destination's dead letters, so one broken receiver can't take the space they all
+  share. The letters are kept in two files of up to half the limit each: `<destination>.jsonl`
+  and `<destination>.old.jsonl`. When the first is full it replaces the second, **discarding the
+  oldest letters**, and the number discarded is logged and counted in `/metrics`. A limit under
+  four times `max_event_size` is rejected. It does not limit the log or retry journals.
 - Cursors are saved every 200 ms, so a crash re-sends what was delivered since.
 - Startup is refused if a destination with pending events is missing from the config;
   `--drop-removed` starts anyway and dead-letters them.
@@ -177,7 +184,7 @@ disk errors. Killing a process does not test power loss.
 2. Log, crash tests, first benchmark
 3. HTTP ingest
 4. Delivery, retries, dead-letter
-5. Reload, metrics, shutdown, Docker image
+5. Reload, metrics, shutdown, dead-letter size limit, Docker image
 
 Later, if asked for: dead-letter replay, brokers, a PostgreSQL outbox source,
 ordering.
