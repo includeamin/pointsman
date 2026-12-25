@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -70,6 +71,8 @@ pub(super) struct Worker {
     saved: u64,
     /// Bytes of its files last counted against the disk limit.
     counted: u64,
+    /// How many events its retry journal holds, for a reload to see.
+    waiting: Arc<AtomicUsize>,
     in_flight: JoinSet<Attempt>,
     failing: bool,
 }
@@ -97,11 +100,14 @@ impl Worker {
         log: Arc<Log>,
         client: HttpClient,
         store: Store,
+        waiting: Arc<AtomicUsize>,
     ) -> Self {
         let saved = log.cursor(&name).unwrap_or(0);
         let counted = store.bytes();
         log.count_other_files(0, counted);
+        waiting.store(store.journal.len(), Ordering::Release);
         Self {
+            waiting,
             reader: log.reader(saved),
             position: saved,
             name,
@@ -117,15 +123,18 @@ impl Worker {
         }
     }
 
-    pub(super) async fn run(mut self) {
+    /// Delivers until the config no longer has the destination, then returns the bytes of its
+    /// files that are counted against the disk limit.
+    pub(super) async fn run(mut self) -> u64 {
         if let Err(problem) = self.deliver().await {
             if stopping(&problem) {
-                return;
+                return self.counted;
             }
             // Carrying on could lose events that have been acknowledged.
             eprintln!("fatal: delivering to `{}` failed: {problem}", self.name);
             std::process::exit(1);
         }
+        self.counted
     }
 
     async fn deliver(&mut self) -> io::Result<()> {
@@ -134,7 +143,7 @@ impl Worker {
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let config = self.config.get();
-            // Reload refuses to remove a destination with events left, so this one stays.
+            // Removed by a reload, which only does so once nothing is waiting.
             let Some(destination) = config.destinations.get(&self.name) else {
                 return Ok(());
             };
@@ -281,6 +290,7 @@ impl Worker {
         .map_err(task)?;
         written?;
         self.count(store.bytes());
+        self.waiting.store(store.journal.len(), Ordering::Release);
         self.store = Some(store);
         // Only now is it safe for the cursor to pass them.
         for offset in settled {

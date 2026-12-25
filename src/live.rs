@@ -20,6 +20,16 @@ impl<T> Live<T> {
         )
     }
 
+    /// Runs `use_it` on the current value, which cannot be replaced until it returns.
+    pub fn with<R>(&self, use_it: impl FnOnce(&T) -> R) -> R {
+        use_it(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
     pub fn replace(&self, value: T) {
         *self
             .0

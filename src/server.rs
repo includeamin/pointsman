@@ -108,7 +108,7 @@ async fn handle(
         let response = answer(StatusCode::METHOD_NOT_ALLOWED, "only POST is served");
         return with(response, ALLOW, "POST");
     }
-    // Held for the whole request, so that a reload does not change it half way.
+    // Held while the request is read, so that a reload does not change its limits half way.
     let config = state.config.get();
     let (head, body) = request.into_parts();
     if let Some(token) = &config.server.bearer_token {
@@ -144,20 +144,28 @@ async fn handle(
         Ok(event) => event,
         Err(problem) => return answer(StatusCode::BAD_REQUEST, &problem),
     };
-    let to = route::destinations(&config.routes, &event.attributes);
-    if to.is_empty() {
+    // Routed by the config of this moment, which stays current until the record is queued: a
+    // reload that has replaced it can then count on no more records following the old routes.
+    let queued = state.config.with(|config| {
+        let to = route::destinations(&config.routes, &event.attributes);
+        if to.is_empty() {
+            return None;
+        }
+        let record = Record {
+            to: to.into_iter().map(String::from).collect(),
+            mode: event.mode,
+            attributes: event.attributes.all().clone(),
+            body: event.body,
+        };
+        Some(state.log.append(record.encode()))
+    });
+    let Some(queued) = queued else {
         return answer(
             StatusCode::UNPROCESSABLE_ENTITY,
             "no route matches the event",
         );
-    }
-    let record = Record {
-        to: to.into_iter().map(String::from).collect(),
-        mode: event.mode,
-        attributes: event.attributes.all().clone(),
-        body: event.body,
     };
-    let stored = match state.log.append(record.encode()) {
+    let stored = match queued {
         Ok(pending) => pending.stored().await,
         Err(problem) => Err(problem),
     };

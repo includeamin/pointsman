@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pointsman::binding::Mode;
-use pointsman::config::load;
+use pointsman::config::{load, Config};
 use pointsman::live::Live;
 use pointsman::log::{Log, Options};
 use pointsman::record::Record;
@@ -14,6 +14,7 @@ use tempfile::TempDir;
 struct Running {
     address: SocketAddr,
     log: Arc<Log>,
+    config: Arc<Live<Config>>,
     // Stops the server when dropped, before the directory goes.
     _runtime: tokio::runtime::Runtime,
     _dir: TempDir,
@@ -38,9 +39,10 @@ routes:
     let mut options = Options::new(&config.storage);
     tweak(&mut options);
     let log = Arc::new(Log::open(options).unwrap());
+    let config = Arc::new(Live::new(config));
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut server = runtime
-        .block_on(Server::bind(Arc::new(Live::new(config)), log.clone()))
+        .block_on(Server::bind(config.clone(), log.clone()))
         .unwrap();
     server.body_timeout = Duration::from_millis(300);
     let address = server.local_addr().unwrap();
@@ -48,6 +50,7 @@ routes:
     Running {
         address,
         log,
+        config,
         _runtime: runtime,
         _dir: dir,
     }
@@ -265,4 +268,25 @@ fn many_clients_at_once_all_get_their_events_stored() {
         assert_eq!(client.join().unwrap(), 202);
     }
     assert_eq!(stored(&running).len(), 64);
+}
+
+#[test]
+fn an_event_is_routed_by_the_config_current_when_it_is_stored() {
+    let running = start();
+    let body = b"{}";
+    let request = request("POST /events", &event("order.placed"), body);
+    let mut stream = TcpStream::connect(running.address).unwrap();
+    stream
+        .write_all(&request[..request.len() - body.len()])
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    // Reloaded while the body is still on its way.
+    let mut changed = (*running.config.get()).clone();
+    changed.routes[0].to = vec!["audit".into()];
+    running.config.replace(changed);
+    stream.write_all(body).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+    assert_eq!(stored(&running)[0].to, ["audit"]);
 }

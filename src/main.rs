@@ -2,9 +2,12 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::signal::unix::{signal, SignalKind};
 
 use pointsman::config::Config;
-use pointsman::delivery;
+use pointsman::delivery::{self, Delivery};
 use pointsman::live::Live;
 use pointsman::log::{Log, Options};
 use pointsman::server::Server;
@@ -27,10 +30,21 @@ fn main() -> ExitCode {
     }
 }
 
-fn load(path: &str) -> Result<Config, String> {
-    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    pointsman::config::load(&text, &|name| std::env::var(name).ok())
+/// How often a watched config file is looked at. A change is applied once it reads the same
+/// twice, so that a file is not loaded half written.
+const WATCH_EVERY: Duration = Duration::from_secs(1);
+
+fn read(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))
+}
+
+fn parse(path: &str, text: &str) -> Result<Config, String> {
+    pointsman::config::load(text, &|name| std::env::var(name).ok())
         .map_err(|problems| format!("{path}:\n{problems}"))
+}
+
+fn load(path: &str) -> Result<Config, String> {
+    parse(path, &read(path)?)
 }
 
 fn check(path: &str) -> ExitCode {
@@ -63,7 +77,8 @@ fn run(path: &str, drop_removed: bool) -> ExitCode {
 }
 
 fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
-    let config = load(path)?;
+    let text = read(path)?;
+    let config = parse(path, &text)?;
     let log = Log::open(Options::new(&config.storage)).map_err(|error| error.to_string())?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     runtime.block_on(async {
@@ -73,10 +88,63 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         let server = Server::bind(config.clone(), log.clone())
             .await
             .map_err(|error| format!("cannot listen: {error}"))?;
-        delivery::start(config, log, drop_removed).map_err(|error| error.to_string())?;
+        let delivery = delivery::start(config.clone(), log, drop_removed)
+            .map_err(|error| error.to_string())?;
+        // Installed before saying we are listening; until then a hang-up ends the process.
+        let hang_up = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
         let address = server.local_addr().map_err(|error| error.to_string())?;
         eprintln!("listening on {address}");
-        server.run().await;
+        tokio::spawn(server.run());
+        reload_when_asked(path, text, &config, delivery, hang_up).await;
         Ok(())
     })
+}
+
+/// Reloads on `SIGHUP`, and when the file changes if `server.watch_config` is set. Never returns.
+async fn reload_when_asked(
+    path: &str,
+    mut applied: String,
+    config: &Live<Config>,
+    mut delivery: Delivery,
+    mut hang_up: tokio::signal::unix::Signal,
+) {
+    let mut tick = tokio::time::interval(WATCH_EVERY);
+    let mut changed: Option<String> = None;
+    loop {
+        let text = tokio::select! {
+            Some(()) = hang_up.recv() => read(path),
+            _ = tick.tick() => {
+                if !config.get().server.watch_config {
+                    continue;
+                }
+                // A file that is missing for a moment is being replaced.
+                let Ok(text) = read(path) else { continue };
+                if text == applied {
+                    changed = None;
+                    continue;
+                }
+                if changed.as_ref() != Some(&text) {
+                    changed = Some(text);
+                    continue;
+                }
+                Ok(text)
+            }
+        };
+        changed = None;
+        let outcome = match text {
+            Ok(text) => {
+                // Remembered even if refused, so that the refusal is reported once.
+                applied = text;
+                match parse(path, &applied) {
+                    Ok(new) => delivery.reload(new).await,
+                    Err(problem) => Err(problem),
+                }
+            }
+            Err(problem) => Err(problem),
+        };
+        match outcome {
+            Ok(()) => eprintln!("reloaded the config"),
+            Err(problem) => eprintln!("reload refused, keeping the old config:\n{problem}"),
+        }
+    }
 }

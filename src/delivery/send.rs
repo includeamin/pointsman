@@ -42,13 +42,15 @@ pub(super) enum Outcome {
     },
 }
 
-/// `needs_tls` makes a machine without any trusted certificates an error at startup.
-pub(super) fn client(needs_tls: bool) -> io::Result<HttpClient> {
+/// The client, and whether it has any certificates to trust. `needs_tls` makes having none an
+/// error.
+pub(super) fn client(needs_tls: bool) -> io::Result<(HttpClient, bool)> {
     // The system's certificates, so that an internal authority is trusted.
     let found = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(found.certs);
-    if needs_tls && roots.is_empty() {
+    let trusts_any = !roots.is_empty();
+    if needs_tls && !trusts_any {
         let problem = format!("no trusted certificates found: {:?}", found.errors);
         return Err(io::Error::other(problem));
     }
@@ -69,9 +71,10 @@ pub(super) fn client(needs_tls: bool) -> io::Result<HttpClient> {
         .https_or_http()
         .enable_http1()
         .wrap_connector(connector);
-    Ok(Client::builder(TokioExecutor::new())
+    let client = Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
-        .build(connector))
+        .build(connector);
+    Ok((client, trusts_any))
 }
 
 /// The request for an event, in the content mode it arrived in.

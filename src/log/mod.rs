@@ -112,6 +112,7 @@ struct Shared {
     committed: watch::Sender<u64>,
     /// Bytes of other files that count against the disk limit.
     other_bytes: AtomicU64,
+    max_disk: AtomicU64,
 }
 
 impl Shared {
@@ -159,6 +160,7 @@ impl Log {
             next: AtomicU64::new(next),
             committed: watch::Sender::new(next),
             other_bytes: AtomicU64::new(0),
+            max_disk: AtomicU64::new(options.max_disk),
         });
         let (requests, incoming) = sync_channel(options.queue);
         let writer = writer::Writer::new(shared.clone(), active, options.clone());
@@ -181,11 +183,27 @@ impl Log {
     pub fn append(&self, record: Vec<u8>) -> Result<Pending, AppendError> {
         let (done, pending) = oneshot::channel();
         let requests = self.requests.as_ref().ok_or(AppendError::Stopped)?;
+        let record = Some(record);
         match requests.try_send(writer::Request { record, done }) {
             Ok(()) => Ok(Pending(pending)),
             Err(TrySendError::Full(_)) => Err(AppendError::Busy),
             Err(TrySendError::Disconnected(_)) => Err(AppendError::Stopped),
         }
+    }
+
+    /// Waits until every record queued before this call is stored. Blocks.
+    pub fn flush(&self) -> Result<(), AppendError> {
+        let (done, pending) = oneshot::channel();
+        let requests = self.requests.as_ref().ok_or(AppendError::Stopped)?;
+        requests
+            .send(writer::Request { record: None, done })
+            .map_err(|_| AppendError::Stopped)?;
+        Pending(pending).wait().map(drop)
+    }
+
+    /// Changes the disk limit.
+    pub fn set_max_disk(&self, bytes: u64) {
+        self.shared.max_disk.store(bytes, Ordering::Relaxed);
     }
 
     /// The offset the next committed record will get.

@@ -12,56 +12,204 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::live::Live;
 use crate::log::{sync_dir, Log};
 use dead::DeadLetters;
 use journal::Journal;
+use send::HttpClient;
 use worker::{decode, Store, Worker};
 
 /// How often log segments every destination has passed are deleted.
 const PRUNE_EVERY: Duration = Duration::from_millis(200);
 const REMOVED: &str = "the destination was removed from the config";
 
+/// The running delivery tasks. Dropping this leaves them running.
+pub struct Delivery {
+    config: Arc<Live<Config>>,
+    log: Arc<Log>,
+    files: Files,
+    client: HttpClient,
+    trusts_any: bool,
+    workers: BTreeMap<String, Running>,
+    /// Bytes counted against the disk limit for destinations that are not configured.
+    retired: BTreeMap<String, u64>,
+}
+
+struct Running {
+    task: JoinHandle<u64>,
+    /// How many events its retry journal holds.
+    waiting: Arc<AtomicUsize>,
+}
+
 /// Starts one task for each destination. Must be called within a Tokio runtime.
 ///
 /// Fails, changing nothing, if a destination that still has events is missing from the config,
 /// unless `drop_removed` says to dead-letter them.
-pub fn start(config: Arc<Live<Config>>, log: Arc<Log>, drop_removed: bool) -> io::Result<()> {
+pub fn start(config: Arc<Live<Config>>, log: Arc<Log>, drop_removed: bool) -> io::Result<Delivery> {
     let current = config.get();
     let files = Files::new(log.dir())?;
     check_removed(&current, &log, &files, drop_removed)?;
 
-    let needs_tls = current
-        .destinations
-        .values()
-        .any(|d| d.url.scheme_str() == Some("https"));
-    let client = send::client(needs_tls)?;
-    let mut workers = Vec::new();
+    let (client, trusts_any) = send::client(needs_tls(&current))?;
+    let mut stores = Vec::new();
     for name in current.destinations.keys() {
-        let store = files.store(name)?;
-        workers.push(Worker::new(
-            name.clone(),
-            config.clone(),
-            log.clone(),
-            client.clone(),
-            store,
-        ));
+        stores.push((name.clone(), files.store(name)?));
     }
     // Dead letters of destinations no longer configured still take up space.
+    let mut retired = BTreeMap::new();
     for name in names_in(&files.dead, ".jsonl")? {
         if !current.destinations.contains_key(&name) {
-            log.count_other_files(0, DeadLetters::open(files.letters(&name))?.bytes());
+            let bytes = DeadLetters::open(files.letters(&name))?.bytes();
+            log.count_other_files(0, bytes);
+            retired.insert(name, bytes);
         }
     }
-    for worker in workers {
-        tokio::spawn(worker.run());
+    let mut delivery = Delivery {
+        config: config.clone(),
+        log: log.clone(),
+        files,
+        client,
+        trusts_any,
+        workers: BTreeMap::new(),
+        retired,
+    };
+    for (name, store) in stores {
+        delivery.spawn(name, store);
     }
     tokio::spawn(prune(config, log));
-    Ok(())
+    Ok(delivery)
+}
+
+fn needs_tls(config: &Config) -> bool {
+    let mut destinations = config.destinations.values();
+    destinations.any(|d| d.url.scheme_str() == Some("https"))
+}
+
+impl Delivery {
+    fn spawn(&mut self, name: String, store: Store) {
+        // Its files are counted by the worker from here on.
+        if let Some(bytes) = self.retired.remove(&name) {
+            self.log.count_other_files(bytes, 0);
+        }
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let worker = Worker::new(
+            name.clone(),
+            self.config.clone(),
+            self.log.clone(),
+            self.client.clone(),
+            store,
+            waiting.clone(),
+        );
+        let task = tokio::spawn(worker.run());
+        self.workers.insert(name, Running { task, waiting });
+    }
+
+    /// Replaces the config with `new`, or changes nothing and says why.
+    pub async fn reload(&mut self, new: Config) -> Result<(), String> {
+        let old = self.config.get();
+        let mut problems = needing_restart(&old, &new);
+        if needs_tls(&new) && !self.trusts_any {
+            problems.push("there are no trusted certificates for https destinations".into());
+        }
+        let removed: Vec<String> = old
+            .destinations
+            .keys()
+            .filter(|name| !new.destinations.contains_key(*name))
+            .cloned()
+            .collect();
+        let routed: BTreeSet<&String> = old.routes.iter().flat_map(|route| &route.to).collect();
+        // Records queued before the last reload may still follow older routes.
+        let log = self.log.clone();
+        tokio::task::spawn_blocking(move || log.flush())
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        for name in &removed {
+            if routed.contains(name) {
+                problems.push(format!(
+                    "`{name}` cannot be removed while routes name it: first reload without them"
+                ));
+            } else if self.is_waiting(name).map_err(|error| error.to_string())? {
+                problems.push(format!(
+                    "`{name}` cannot be removed while events are waiting for it"
+                ));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(problems.join("\n"));
+        }
+
+        let mut added = Vec::new();
+        for name in new.destinations.keys() {
+            if old.destinations.contains_key(name) {
+                continue;
+            }
+            // Only events accepted from now on are for it.
+            let store = self.log.save_cursor(name, self.log.next_offset());
+            let store = store.and_then(|()| self.files.store(name));
+            added.push((name.clone(), store.map_err(|error| error.to_string())?));
+        }
+        self.log.set_max_disk(new.storage.max_disk);
+        self.config.replace(new);
+        for name in removed {
+            let running = self
+                .workers
+                .remove(&name)
+                .expect("one for each destination");
+            // Waited for, so that two tasks never share a destination's files.
+            let counted = running.task.await.map_err(|error| error.to_string())?;
+            self.retired.insert(name, counted);
+        }
+        for (name, store) in added {
+            self.spawn(name, store);
+        }
+        Ok(())
+    }
+
+    /// Whether any stored event has yet to be delivered to `name`, or given up on.
+    fn is_waiting(&self, name: &str) -> io::Result<bool> {
+        // Read before the journal's count: an event is in the journal before the cursor
+        // passes it.
+        let cursor = self.log.cursor(name).unwrap_or(0);
+        if self.workers[name].waiting.load(Ordering::Acquire) > 0 {
+            return Ok(true);
+        }
+        let mut reader = self.log.reader(cursor);
+        while let Some((_, record)) = reader.next_record()? {
+            if decode(&record)?.to.iter().any(|to| to == name) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The settings that differ and are only read at startup.
+fn needing_restart(old: &Config, new: &Config) -> Vec<String> {
+    let changed = [
+        ("server.listen", old.server.listen != new.server.listen),
+        ("storage.path", old.storage.path != new.storage.path),
+        (
+            "storage.durability",
+            old.storage.durability != new.storage.durability,
+        ),
+        (
+            "storage.group_commit_wait",
+            old.storage.group_commit_wait != new.storage.group_commit_wait,
+        ),
+    ];
+    changed
+        .into_iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(field, _)| format!("{field} cannot change without a restart"))
+        .collect()
 }
 
 async fn prune(config: Arc<Live<Config>>, log: Arc<Log>) {

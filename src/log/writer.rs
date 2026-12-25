@@ -21,7 +21,8 @@ const BATCH_BYTES: usize = 4 << 20;
 type Done = oneshot::Sender<Result<u64, AppendError>>;
 
 pub(super) struct Request {
-    pub record: Vec<u8>,
+    /// `None` only asks to hear when everything queued before it is stored.
+    pub record: Option<Vec<u8>>,
     pub done: Done,
 }
 
@@ -86,7 +87,8 @@ impl Writer {
             Durability::Interval => Duration::ZERO,
         };
         let deadline = Instant::now() + wait;
-        let mut bytes = first.record.len();
+        let size = |request: &Request| request.record.as_ref().map_or(0, Vec::len);
+        let mut bytes = size(&first);
         let mut batch = vec![first];
         while batch.len() < BATCH_RECORDS && bytes < BATCH_BYTES {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -94,7 +96,7 @@ impl Writer {
             let Ok(request) = incoming.recv_timeout(left) else {
                 break;
             };
-            bytes += request.record.len();
+            bytes += size(&request);
             batch.push(request);
         }
         batch
@@ -112,7 +114,14 @@ impl Writer {
         let mut buffer = Vec::new();
         let mut accepted: Vec<(Done, u64)> = Vec::with_capacity(batch.len());
 
+        let max_disk = self.shared.max_disk.load(Ordering::Relaxed);
+        let mut flushes = Vec::new();
+
         for Request { record, done } in batch {
+            let Some(record) = record else {
+                flushes.push(done);
+                continue;
+            };
             let size = HEADER + record.len() as u64;
             let filled = active.bytes + buffer.len() as u64;
             let rotate = filled > SEGMENT_HEADER && filled + size > self.options.segment_size;
@@ -120,7 +129,7 @@ impl Writer {
             let length = u32::try_from(record.len())
                 .ok()
                 .filter(|&length| length <= MAX_RECORD);
-            let Some(length) = length.filter(|_| used + needed <= self.options.max_disk) else {
+            let Some(length) = length.filter(|_| used + needed <= max_disk) else {
                 let _ = done.send(Err(AppendError::Full));
                 continue;
             };
@@ -138,17 +147,19 @@ impl Writer {
             next += 1;
         }
 
-        if accepted.is_empty() {
-            return Ok(());
+        if !accepted.is_empty() {
+            self.write(&mut buffer)?;
+            if self.options.durability == Durability::Fsync {
+                self.sync()?;
+            }
+            self.shared.next.store(next, Ordering::Release);
+            self.shared.committed.send_replace(next);
+            for (done, offset) in accepted {
+                let _ = done.send(Ok(offset));
+            }
         }
-        self.write(&mut buffer)?;
-        if self.options.durability == Durability::Fsync {
-            self.sync()?;
-        }
-        self.shared.next.store(next, Ordering::Release);
-        self.shared.committed.send_replace(next);
-        for (done, offset) in accepted {
-            let _ = done.send(Ok(offset));
+        for done in flushes {
+            let _ = done.send(Ok(next));
         }
         Ok(())
     }

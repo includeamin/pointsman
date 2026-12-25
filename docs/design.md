@@ -1,7 +1,8 @@
 # pointsman design
 
 Status: **in progress**. Milestones 1 to 4 are built: events are received,
-stored and delivered. Reload, metrics, clean shutdown and an image are not.
+stored and delivered. Of milestone 5, reload is built; metrics, clean shutdown, the dead-letter
+size limit and an image are not.
 
 A single binary that receives CloudEvents over HTTP, routes them by their attributes and
 delivers them. Where reliability conflicts with speed or footprint, reliability wins.
@@ -129,20 +130,23 @@ No scripting or transform plugins. Heavy extras become optional build features.
 
 ## Reload
 
-`SIGHUP`, or a change to the file with `server.watch_config: true`, reloads the config.
+`SIGHUP` reloads the config. With `server.watch_config: true`, so does a change to the file,
+once it has read the same for a second.
 
 - The new file passes the same validation as `check`, then replaces the old one atomically. If
-  it is invalid, the old config stays and the failure is logged and counted. Nothing is ever
-  partly applied.
+  it is invalid, the old config stays and the problem is logged, and counted in `/metrics` once
+  that exists. Nothing is ever partly applied.
 - `server.listen` and `storage`, except `max_disk`, need a restart. A reload that changes them is
   rejected.
-- Requests and deliveries in progress finish on the old config.
+- A request is checked against the config it arrived under, and routed by the one current when
+  it is stored. Deliveries in progress finish on the old config.
 - Accepted events keep their destinations. A changed URL or header applies to those still
-  pending, and a new destination gets only new events.
-- A reload that removes (or renames) a destination with pending events, including ones awaiting
-  retry, is rejected. To remove one, first reload without routes to it, let it drain, then reload
-  without it. The check and the swap are atomic with ingest.
-- The environment of a running process can't change, so rotate secrets with `${file:...}`.
+  pending, a retry already scheduled keeps its time, and a new destination gets only new events.
+- Removing (or renaming) a destination takes two reloads: first remove the routes to it and let
+  it drain, then remove it. A reload is rejected if it removes a destination that the current
+  routes name, or that has pending events, including ones awaiting retry. Its dead letters stay.
+- Only the config file is watched. The environment of a running process can't change, so rotate
+  secrets with `${file:...}` and send `SIGHUP`.
 
 ## Implementation
 
