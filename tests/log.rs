@@ -10,6 +10,8 @@ use tempfile::TempDir;
 
 /// Bytes a record takes on disk beyond its payload.
 const HEADER: u64 = 12;
+/// Bytes at the start of every segment.
+const SEGMENT_HEADER: u64 = 16;
 
 fn options(dir: &Path) -> Options {
     Options::new(&Storage {
@@ -125,7 +127,7 @@ fn a_full_segment_starts_a_new_one() {
 fn a_tail_torn_at_any_byte_is_cut_off() {
     let full = written(&[b"first", b"second"]);
     let bytes = fs::read(&segments(full.path())[0]).unwrap();
-    let first = (HEADER + 5) as usize;
+    let first = (SEGMENT_HEADER + HEADER + 5) as usize;
     for length in first + 1..bytes.len() {
         let dir = written(&[]);
         fs::write(&segments(dir.path())[0], &bytes[..length]).unwrap();
@@ -162,7 +164,7 @@ fn damage_before_the_last_record_stops_startup() {
         let dir = written(&[b"first", b"second"]);
         let path = segments(dir.path())[0].clone();
         let before = fs::metadata(&path).unwrap().len();
-        flip(&path, at);
+        flip(&path, SEGMENT_HEADER as usize + at);
         let problem = refused(dir.path());
         assert!(problem.contains("corrupt"), "byte {at}: {problem}");
         assert_eq!(fs::metadata(&path).unwrap().len(), before, "byte {at}");
@@ -290,7 +292,7 @@ fn appends_are_refused_while_the_queue_is_full() {
 fn the_disk_limit_refuses_appends_until_space_is_freed() {
     let dir = TempDir::new().unwrap();
     let mut opts = options(dir.path());
-    opts.max_disk = 200;
+    opts.max_disk = 250;
     opts.segment_size = 50;
     let log = Log::open(opts.clone()).unwrap();
     let mut stored = 0;
@@ -356,7 +358,7 @@ fn a_cursor_past_the_end_of_the_log_is_pulled_back() {
     // A power failure with `durability: interval` can lose the newest records.
     let path = &segments(dir.path())[0];
     let bytes = fs::read(path).unwrap();
-    fs::write(path, &bytes[..bytes.len() / 2]).unwrap();
+    fs::write(path, &bytes[..bytes.len() - 1]).unwrap();
     let log = open(dir.path());
     assert_eq!(log.cursor("billing"), Some(1));
     drop(log);
@@ -390,4 +392,124 @@ fn interval_durability_syncs_in_the_background() {
     assert!(syncs.load(Ordering::SeqCst) - before < 25);
     std::thread::sleep(Duration::from_millis(500));
     assert!(syncs.load(Ordering::SeqCst) > before);
+}
+
+/// Appends records that are written together, with no sync between them.
+fn put_together(log: &Log, records: &[&[u8]]) {
+    let pending: Vec<_> = records
+        .iter()
+        .map(|record| log.append(record.to_vec()).expect("accepted"))
+        .collect();
+    for one in pending {
+        one.wait().expect("committed");
+    }
+}
+
+/// Options under which records appended back to back share one batch.
+fn batching(dir: &Path) -> Options {
+    let mut opts = options(dir);
+    opts.group_commit_wait = Duration::from_millis(200);
+    opts
+}
+
+/// Where the record after `before` starts in the first segment.
+fn position(before: &[&[u8]]) -> usize {
+    let records: u64 = before.iter().map(|r| HEADER + r.len() as u64).sum();
+    (SEGMENT_HEADER + records) as usize
+}
+
+#[test]
+fn damage_in_the_last_batch_is_cut_off_with_what_follows_it() {
+    // Power loss can keep later parts of an unsynced write and lose earlier ones.
+    for damaged in [0, HEADER as usize] {
+        let dir = TempDir::new().unwrap();
+        let log = Log::open(batching(dir.path())).unwrap();
+        put(&log, b"synced");
+        put_together(&log, &[b"one", b"two", b"three"]);
+        drop(log);
+        flip(
+            &segments(dir.path())[0],
+            position(&[b"synced", b"one"]) + damaged,
+        );
+        let log = open(dir.path());
+        assert_eq!(
+            all(&log),
+            vec![(0, b"synced".to_vec()), (1, b"one".to_vec())]
+        );
+        assert_eq!(put(&log, b"next"), 2);
+        assert_eq!(all(&log).len(), 3);
+    }
+}
+
+#[test]
+fn damage_in_a_batch_that_a_later_write_followed_stops_startup() {
+    let dir = TempDir::new().unwrap();
+    let log = Log::open(batching(dir.path())).unwrap();
+    put_together(&log, &[b"one", b"two"]);
+    put_together(&log, &[b"three", b"four"]);
+    drop(log);
+    flip(&segments(dir.path())[0], position(&[]) + HEADER as usize);
+    assert!(refused(dir.path()).contains("corrupt"));
+}
+
+#[test]
+fn a_write_after_reopening_shows_that_earlier_records_were_synced() {
+    let dir = written(&[b"old"]);
+    put(&open(dir.path()), b"new");
+    flip(&segments(dir.path())[0], position(&[]) + HEADER as usize);
+    assert!(refused(dir.path()).contains("corrupt"));
+}
+
+#[test]
+fn with_interval_durability_unsynced_batches_count_as_one() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = options(dir.path());
+    opts.durability = Durability::Interval;
+    let log = Log::open(opts).unwrap();
+    for record in [b"one", b"two", b"six"] {
+        put(&log, record);
+    }
+    drop(log);
+    flip(&segments(dir.path())[0], position(&[b"one"]));
+    assert_eq!(all(&open(dir.path())), vec![(0, b"one".to_vec())]);
+}
+
+#[test]
+fn a_record_inside_a_payload_is_not_taken_for_a_later_write() {
+    // Payloads come from outside, and could hold the bytes of a record.
+    let other = written(&[b"forged"]);
+    let bytes = fs::read(&segments(other.path())[0]).unwrap();
+    let forged = &bytes[SEGMENT_HEADER as usize..];
+
+    let dir = TempDir::new().unwrap();
+    let log = Log::open(batching(dir.path())).unwrap();
+    put_together(&log, &[b"one", forged]);
+    drop(log);
+    flip(&segments(dir.path())[0], position(&[]) + HEADER as usize);
+    assert_eq!(all(&open(dir.path())), vec![]);
+}
+
+#[test]
+fn a_segment_whose_creation_was_interrupted_is_started_again() {
+    let header = {
+        let dir = written(&[]);
+        fs::read(&segments(dir.path())[0]).unwrap()
+    };
+    assert_eq!(header.len() as u64, SEGMENT_HEADER);
+    let zeros = vec![0; header.len()];
+    for left in [&header[..0], &header[..7], &zeros[..]] {
+        let dir = written(&[]);
+        fs::write(&segments(dir.path())[0], left).unwrap();
+        let log = open(dir.path());
+        assert_eq!(put(&log, b"a"), 0);
+        drop(log);
+        assert_eq!(all(&open(dir.path())).len(), 1);
+    }
+}
+
+#[test]
+fn a_damaged_segment_header_stops_startup() {
+    let dir = written(&[b"a"]);
+    flip(&segments(dir.path())[0], 9);
+    assert!(refused(dir.path()).contains("corrupt"));
 }

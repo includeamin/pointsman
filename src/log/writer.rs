@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
-use super::segment::{self, Segment, HEADER};
+use super::segment::{self, HEADER, MAX_RECORD, SEGMENT_HEADER};
 use super::{AppendError, Options, Shared};
 use crate::config::Durability;
 
@@ -113,24 +113,26 @@ impl Writer {
 
         for Request { record, done } in batch {
             let size = HEADER + record.len() as u64;
-            let length = u32::try_from(record.len()).ok();
-            let Some(length) = length.filter(|_| used + size <= self.options.max_disk) else {
+            let filled = active.bytes + buffer.len() as u64;
+            let rotate = filled > SEGMENT_HEADER && filled + size > self.options.segment_size;
+            let needed = size + if rotate { SEGMENT_HEADER } else { 0 };
+            let length = u32::try_from(record.len())
+                .ok()
+                .filter(|&length| length <= MAX_RECORD);
+            let Some(length) = length.filter(|_| used + needed <= self.options.max_disk) else {
                 let _ = done.send(Err(AppendError::Full));
                 continue;
             };
-            let filled = active.bytes + buffer.len() as u64;
-            if filled > 0 && filled + size > self.options.segment_size {
+            if rotate {
                 self.write(&mut buffer)?;
                 self.sync()?;
-                self.file = segment::create(&self.shared.log_dir, next)?;
-                active = Segment {
-                    base: next,
-                    bytes: 0,
-                };
+                (self.file, active) = segment::create(&self.shared.log_dir, next)?;
                 self.shared.segments().push(active);
             }
-            segment::encode(&record, length, &mut buffer);
-            used += size;
+            // Marks the first record written since the last sync.
+            let after_sync = self.unsynced_since.is_none() && buffer.is_empty();
+            segment::encode(&record, length, after_sync, active.salt, &mut buffer);
+            used += needed;
             accepted.push((done, next));
             next += 1;
         }
@@ -139,11 +141,8 @@ impl Writer {
             return Ok(());
         }
         self.write(&mut buffer)?;
-        match self.options.durability {
-            Durability::Fsync => self.sync()?,
-            Durability::Interval => {
-                self.unsynced_since.get_or_insert_with(Instant::now);
-            }
+        if self.options.durability == Durability::Fsync {
+            self.sync()?;
         }
         self.shared.next.store(next, Ordering::Release);
         for (done, offset) in accepted {
@@ -153,7 +152,11 @@ impl Writer {
     }
 
     fn write(&mut self, buffer: &mut Vec<u8>) -> io::Result<()> {
+        if buffer.is_empty() {
+            return Ok(());
+        }
         self.file.write_all(buffer)?;
+        self.unsynced_since.get_or_insert_with(Instant::now);
         if let Some(active) = self.shared.segments().last_mut() {
             active.bytes += buffer.len() as u64;
         }

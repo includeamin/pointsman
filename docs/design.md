@@ -44,12 +44,13 @@ CloudEvents 1.0, binary and structured mode (no batches yet). `data` is never pa
 
 Append-only segment files.
 
-- A record's length and its contents each carry a CRC32C. Concurrent writes share one `fsync`
-  (group commit).
+- Records carry CRC32C checksums. Concurrent writes share one `fsync` (group commit).
 - A failed write or `fsync` exits the process: the data may already be lost.
-- On recovery, a torn record at the end is cut off. Corruption anywhere else stops startup.
-  This includes a power failure that damages a record in the last unsynced batch but keeps a
-  later one: nothing acknowledged is lost, but the log needs repair by hand.
+- The first record written after each sync is marked. On recovery, damage with no mark after it
+  is in unconfirmed writes: it is cut off, with a warning. Damage with a mark after it, in an
+  older segment, or a missing segment stops startup. So disk damage to the newest synced writes
+  is cut off too, not reported as corruption.
+- Each segment has a random salt in its checksums, so an event's contents can't pose as a record.
 - One process at a time: the directory is locked.
 - Each destination saves a cursor atomically. A segment is deleted once all cursors pass it.
 - `durability: interval` syncs every 100 ms. It is faster, but a power failure can lose
@@ -133,9 +134,9 @@ where each sync is a full flush to the drive; Linux is not yet measured):
 
 | Concurrent writers | 1 | 32 | 256 | 1024 |
 |---|---|---|---|---|
-| `fsync`, events/s | 67 | 2,250 | 16,500 | 39,000 |
-| `fsync`, p99 ms | 29 | 21 | 24 | 55 |
-| `interval`, events/s | 30,000 | 63,000 | 109,000 | 76,000 |
+| `fsync`, events/s | 80 | 1,900 | 17,200 | 41,000 |
+| `fsync`, p99 ms | 18 | 53 | 23 | 47 |
+| `interval`, events/s | 31,000 | 76,000 | 129,000 | 75,000 |
 
 So the durable target needs at least a couple of hundred requests in flight on this machine.
 
