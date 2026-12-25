@@ -2,6 +2,7 @@
 name = "pointsman"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "A small, config-driven CloudEvents router in one binary."
 repository = "https://github.com/includeamin/pointsman"
@@ -10,3 +11,6 @@ keywords = ["cloudevents", "router", "events"]
 publish = false
 
 [dependencies]
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
