@@ -11,15 +11,25 @@ keywords = ["cloudevents", "router", "events"]
 publish = false
 
 [dependencies]
+bytes = "1"
 crc32c = "0.6"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
-tokio = { version = "1", features = ["sync"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 tempfile = "3"
 
 [[bench]]
 name = "log"
+harness = false
+
+[[bench]]
+name = "http"
 harness = false

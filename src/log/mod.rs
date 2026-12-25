@@ -90,6 +90,11 @@ impl std::error::Error for AppendError {}
 pub struct Pending(oneshot::Receiver<Result<u64, AppendError>>);
 
 impl Pending {
+    /// Waits until the record is stored, and returns its offset.
+    pub async fn stored(self) -> Result<u64, AppendError> {
+        self.0.await.unwrap_or(Err(AppendError::Stopped))
+    }
+
     /// Blocks until the record is stored, and returns its offset.
     pub fn wait(self) -> Result<u64, AppendError> {
         self.0.blocking_recv().unwrap_or(Err(AppendError::Stopped))

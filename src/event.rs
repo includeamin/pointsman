@@ -20,6 +20,10 @@ impl Attributes {
         Ok(Self(attributes))
     }
 
+    pub fn all(&self) -> &BTreeMap<String, String> {
+        &self.0
+    }
+
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0.get(name).map(String::as_str)
     }
