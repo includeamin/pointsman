@@ -59,8 +59,8 @@ Append-only segment files.
 | anything else (redirects are not followed) | dead-letter |
 
 Waiting events move to a retry file, so one failure doesn't pin old segments. After
-`max_attempts` they are dead-lettered or dropped. A destination removed from the config has its
-pending events dead-lettered.
+`max_attempts` they are dead-lettered or dropped. A destination missing from the config at startup
+has its pending events dead-lettered.
 
 ## Configuration
 
@@ -110,7 +110,9 @@ No scripting or transform plugins. Heavy extras become optional build features.
 - Requests and deliveries in progress finish on the old config.
 - Accepted events keep their destinations. A changed URL or header applies to those still
   pending, and a new destination gets only new events.
-- A removed destination's pending events are dead-lettered.
+- A reload that removes (or renames) a destination with pending events, including ones awaiting
+  retry, is rejected. To remove one, first reload without routes to it, let it drain, then reload
+  without it. The check and the swap are atomic with ingest.
 - The environment of a running process can't change, so rotate secrets with `${file:...}`.
 
 ## Implementation
