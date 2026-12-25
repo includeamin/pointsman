@@ -7,6 +7,8 @@ Kubernetes, no sidecar.
 
 A pointsman is the person who switches the rail points to send each train down the right track.
 
+The full proposal is in [docs/design.md](docs/design.md).
+
 ## First version
 
 - Receive CloudEvents over HTTP.

@@ -1,0 +1,127 @@
+# pointsman design
+
+Status: **proposed**, not implemented.
+
+A single binary that receives CloudEvents over HTTP, routes them by their attributes and
+delivers them. Where reliability conflicts with speed or footprint, reliability wins.
+
+**Assumes:** up to 10,000 events/s, under 64 KiB each, no ordering, one node with a persistent
+disk.
+
+**Guarantees:** an event answered `202` reaches every matched destination or its dead-letter
+file. Delivery is at least once, so receivers deduplicate on `source` + `id`. Losing the disk
+loses events.
+
+## Flow
+
+```
+HTTP -> validate -> match -> append to log -> fsync -> 202
+                                  |
+                   one worker per destination, each with its own
+                   cursor, concurrency limit, retries and dead-letter file
+```
+
+## Ingest
+
+CloudEvents 1.0, binary and structured mode (no batches yet). `data` is never parsed.
+
+| Status | When |
+|---|---|
+| `202` | stored |
+| `400` / `401` / `413` | invalid / bad token / too large |
+| `422` | no route matched |
+| `429` | ingest queue full |
+| `503` | disk limit reached or shutting down |
+
+## Routing
+
+- All attributes in `match` must match, exactly or with `*`.
+- An event goes to every destination of every matching route, once each.
+- A `fallback` route applies only when nothing else matches.
+- Destinations are resolved at ingest, so config changes don't reroute accepted events.
+
+## Storage
+
+Append-only segment files.
+
+- Records carry a CRC32C checksum. Concurrent writes share one `fsync` (group commit).
+- A failed write or `fsync` exits the process: the data may already be lost.
+- On recovery, a torn record at the end is cut off. Corruption anywhere else stops startup.
+- Each destination saves a cursor atomically. A segment is deleted once all cursors pass it.
+- `durability: interval` is faster, but a power failure can lose acknowledged events.
+
+## Delivery
+
+| Result | Action |
+|---|---|
+| `2xx` | done |
+| `408`, `429`, `5xx`, timeout, connection error | retry with backoff and jitter, honouring `Retry-After` |
+| anything else (redirects are not followed) | dead-letter |
+
+Waiting events move to a retry file, so one failure doesn't pin old segments. After
+`max_attempts` they are dead-lettered or dropped. A destination removed from the config has its
+pending events dead-lettered.
+
+## Configuration
+
+Everything has a default. Unknown keys stop startup, `pointsman check` validates a file, and
+`${NAME}` reads the environment.
+
+```yaml
+server:
+  listen: 0.0.0.0:8080
+  max_event_size: 64KiB
+  auth: { bearer_token: "${INGEST_TOKEN}" }
+storage:
+  path: /var/lib/pointsman
+  max_disk: 2GiB
+  durability: fsync          # or: interval
+  group_commit_wait: 2ms
+defaults:                    # per destination, overridable
+  concurrency: 32
+  timeout: 5s
+  retry: { max_attempts: 10, backoff: 500ms, max_backoff: 5m }
+  on_failure: dead_letter    # or: drop
+destinations:
+  billing: { url: "http://billing:8000/events" }
+  audit:
+    url: https://audit.internal/events
+    concurrency: 4
+    headers: { Authorization: "Bearer ${AUDIT_TOKEN}" }
+routes:
+  - match: { type: "order.*", source: "/shop" }
+    to: [billing, audit]
+  - match: {}
+    to: [audit]
+    fallback: true
+```
+
+No scripting or transform plugins. Heavy extras become optional build features.
+
+## Implementation
+
+Rust, Tokio, hyper, rustls; a static binary with few dependencies. `/healthz`, `/readyz` and
+Prometheus `/metrics`. `SIGTERM` drains and saves cursors. Inbound TLS is left to a proxy.
+
+**Targets (unmeasured):** binary under 10 MB, idle memory under 20 MB, 10,000 durable 1 KiB
+events/s on one SSD.
+
+**Testing:** kill under load and check nothing acknowledged is lost; corrupt segments; inject
+disk errors.
+
+## Milestones
+
+1. Config, validation, matching, `check`
+2. Log, crash tests, first benchmark
+3. HTTP ingest
+4. Delivery, retries, dead-letter
+5. Metrics, shutdown, Docker image
+
+Later, if asked for: dead-letter replay, config reload, brokers, a PostgreSQL outbox source,
+ordering.
+
+## Why our own log
+
+It needs only append and cursors, while SQLite adds a C dependency and more work per event, and
+redb is a general store. Crash recovery is then ours to get right, so storage sits behind an
+interface with SQLite as the fallback.
