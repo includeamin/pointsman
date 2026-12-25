@@ -104,7 +104,8 @@ impl Writer {
     fn commit(&mut self, batch: Vec<Request>) -> io::Result<()> {
         let (mut used, mut active) = {
             let segments = self.shared.segments();
-            let used: u64 = segments.iter().map(|segment| segment.bytes).sum();
+            let other = self.shared.other_bytes.load(Ordering::Relaxed);
+            let used: u64 = segments.iter().map(|segment| segment.bytes).sum::<u64>() + other;
             (used, *segments.last().expect("there is always a segment"))
         };
         let mut next = self.shared.next.load(Ordering::Acquire);
@@ -145,6 +146,7 @@ impl Writer {
             self.sync()?;
         }
         self.shared.next.store(next, Ordering::Release);
+        self.shared.committed.send_replace(next);
         for (done, offset) in accepted {
             let _ = done.send(Ok(offset));
         }

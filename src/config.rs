@@ -402,6 +402,10 @@ impl Check<'_> {
         let mut headers = BTreeMap::new();
         for (header, value) in raw.headers {
             let field = format!("{at}.headers.{header}");
+            let framing = ["content-length", "transfer-encoding", "host", "connection"];
+            if framing.iter().any(|name| header.eq_ignore_ascii_case(name)) {
+                self.fail(&field, "this header is set by pointsman");
+            }
             if header.is_empty()
                 || !header
                     .chars()

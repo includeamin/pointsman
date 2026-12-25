@@ -1,9 +1,10 @@
-//! pointsman: a CloudEvents router. It accepts and stores events; it does not deliver yet.
+//! pointsman: a CloudEvents router. It accepts events, stores them and delivers them.
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use pointsman::config::Config;
+use pointsman::delivery;
 use pointsman::live::Live;
 use pointsman::log::{Log, Options};
 use pointsman::server::Server;
@@ -17,9 +18,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["check", path] => check(path),
-        ["run", path] => run(path),
+        ["run", path] => run(path, false),
+        ["run", "--drop-removed", path] => run(path, true),
         _ => {
-            eprintln!("usage: pointsman run|check <config.yaml> | pointsman --version");
+            eprintln!("usage: pointsman run [--drop-removed] <config.yaml> | pointsman check <config.yaml> | pointsman --version");
             ExitCode::from(2)
         }
     }
@@ -50,8 +52,8 @@ fn check(path: &str) -> ExitCode {
     }
 }
 
-fn run(path: &str) -> ExitCode {
-    match serve(path) {
+fn run(path: &str, drop_removed: bool) -> ExitCode {
+    match serve(path, drop_removed) {
         Ok(()) => ExitCode::SUCCESS,
         Err(problem) => {
             eprintln!("{problem}");
@@ -60,16 +62,19 @@ fn run(path: &str) -> ExitCode {
     }
 }
 
-fn serve(path: &str) -> Result<(), String> {
+fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
     let config = load(path)?;
     let log = Log::open(Options::new(&config.storage)).map_err(|error| error.to_string())?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     runtime.block_on(async {
-        let server = Server::bind(Arc::new(Live::new(config)), Arc::new(log))
+        let config = Arc::new(Live::new(config));
+        let log = Arc::new(log);
+        // Bound first, so that nothing is delivered if the address is taken.
+        let server = Server::bind(config.clone(), log.clone())
             .await
             .map_err(|error| format!("cannot listen: {error}"))?;
+        delivery::start(config, log, drop_removed).map_err(|error| error.to_string())?;
         let address = server.local_addr().map_err(|error| error.to_string())?;
-        eprintln!("warning: events are stored but not yet delivered");
         eprintln!("listening on {address}");
         server.run().await;
         Ok(())

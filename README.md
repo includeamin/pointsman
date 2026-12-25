@@ -3,8 +3,8 @@
 A small, config-driven [CloudEvents](https://cloudevents.io) router in a single binary: no
 Kubernetes, no sidecar.
 
-> **Status: early.** Events are received and stored, but **not yet delivered**, so don't use it
-> for real traffic.
+> **Status: early.** Events are received, stored and delivered, but there is no config reload,
+> metrics or clean shutdown yet, and it has not run in production anywhere.
 
 ```sh
 export INGEST_TOKEN=secret AUDIT_TOKEN=secret
@@ -28,6 +28,10 @@ The full proposal is in [docs/design.md](docs/design.md).
 - Forward them over HTTP to the matching destinations.
 - Deliver **at least once**: accept an event only after it is stored in a local queue on disk,
   retry failed deliveries, and keep those that never succeed in a dead-letter file.
+
+**Watch the retry settings:** by default an event is given up on after ten attempts, which span
+only two to four minutes. Raise `retry.max_attempts` to ride out longer outages. Events given up
+on are written to `dead/<destination>.jsonl`, and nothing replays them yet.
 
 A sketch of the configuration (see [pointsman.example.yaml](pointsman.example.yaml)):
 

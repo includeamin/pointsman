@@ -15,14 +15,15 @@ use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::{sync_dir, Shared, SyncFn};
 
-pub(super) const HEADER: u64 = 12;
-pub(super) const SEGMENT_HEADER: u64 = 16;
+pub(crate) const HEADER: u64 = 12;
+pub(crate) const SEGMENT_HEADER: u64 = 16;
 /// The longest payload; the top bit of the length word is the flag.
 pub(super) const MAX_RECORD: u32 = AFTER_SYNC - 1;
 
@@ -41,7 +42,7 @@ pub(super) fn path(dir: &Path, base: u64) -> PathBuf {
     dir.join(format!("{base:020}.log"))
 }
 
-pub(super) fn encode(record: &[u8], length: u32, after_sync: bool, salt: u32, into: &mut Vec<u8>) {
+pub(crate) fn encode(record: &[u8], length: u32, after_sync: bool, salt: u32, into: &mut Vec<u8>) {
     let word = length | if after_sync { AFTER_SYNC } else { 0 };
     let word = word.to_le_bytes();
     into.extend_from_slice(&word);
@@ -52,24 +53,95 @@ pub(super) fn encode(record: &[u8], length: u32, after_sync: bool, salt: u32, in
 
 /// Creates an empty segment and makes it durable.
 pub(super) fn create(dir: &Path, base: u64) -> io::Result<(File, Segment)> {
-    let mut file = OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .open(path(dir, base))?;
-    // The standard library seeds this from the operating system's randomness.
-    let salt = RandomState::new().hash_one(base) as u32;
-    let mut header = MAGIC.to_vec();
-    header.extend_from_slice(&salt.to_le_bytes());
-    header.extend_from_slice(&crc32c::crc32c(&header).to_le_bytes());
-    file.write_all(&header)?;
-    file.sync_all()?;
-    sync_dir(dir)?;
+    let (file, salt) = create_file(&path(dir, base))?;
     let segment = Segment {
         base,
         bytes: SEGMENT_HEADER,
         salt,
     };
     Ok((file, segment))
+}
+
+/// Creates a file that holds no records yet, and returns it with its salt.
+pub(crate) fn create_file(path: &Path) -> io::Result<(File, u32)> {
+    let mut file = OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(path)?;
+    // The standard library seeds this from the operating system's randomness.
+    let salt = RandomState::new().hash_one(path) as u32;
+    let mut header = MAGIC.to_vec();
+    header.extend_from_slice(&salt.to_le_bytes());
+    header.extend_from_slice(&crc32c::crc32c(&header).to_le_bytes());
+    file.write_all(&header)?;
+    file.sync_all()?;
+    sync_dir(path.parent().expect("the file is in a directory"))?;
+    Ok((file, salt))
+}
+
+pub(crate) struct Recovered {
+    pub salt: u32,
+    /// Length of the file.
+    pub bytes: u64,
+    pub records: u64,
+}
+
+/// Checks a file of records, handing each one's position and payload to `visit`. If the file may
+/// have been in the middle of a write, an unfinished one is cut off; other damage is an error.
+pub(crate) fn recover_file(
+    path: &Path,
+    may_be_unfinished: bool,
+    visit: &mut dyn FnMut(u64, &[u8]),
+) -> io::Result<Recovered> {
+    let size = fs::metadata(path)?.len();
+    let mut file = BufReader::new(File::open(path)?);
+    let Some(salt) = read_salt(&mut file)? else {
+        // Records are only written once the header is durable.
+        if may_be_unfinished && size <= SEGMENT_HEADER {
+            fs::remove_file(path)?;
+            let (_, salt) = create_file(path)?;
+            return Ok(Recovered {
+                salt,
+                bytes: SEGMENT_HEADER,
+                records: 0,
+            });
+        }
+        return Err(corrupt(path, 0));
+    };
+    let scan = scan(&mut file, size, salt, visit)?;
+    if scan.bytes < size {
+        if !may_be_unfinished || written_after(path, scan.bytes, salt)? {
+            return Err(corrupt(path, scan.bytes));
+        }
+        eprintln!(
+            "warning: cutting {} bytes of an unfinished write from {}",
+            size - scan.bytes,
+            path.display()
+        );
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(scan.bytes)?;
+        file.sync_all()?;
+    }
+    Ok(Recovered {
+        salt,
+        bytes: scan.bytes,
+        records: scan.records,
+    })
+}
+
+/// The payload of the record at `position`.
+pub(crate) fn read_record(file: &File, position: u64, salt: u32) -> io::Result<Vec<u8>> {
+    let mut header = [0; HEADER as usize];
+    file.read_exact_at(&mut header, position)?;
+    let header = Header::read(&mut &header[..])?;
+    if header.is_intact(salt) {
+        let mut payload = vec![0; header.length() as usize];
+        file.read_exact_at(&mut payload, position + HEADER)?;
+        if crc32c::crc32c(&payload) == header.payload_crc {
+            return Ok(payload);
+        }
+    }
+    Err(damaged(format!("the record at byte {position} is corrupt")))
 }
 
 /// The salt, if the file starts with an intact segment header.
@@ -108,38 +180,13 @@ pub(super) fn recover(dir: &Path, sync: &SyncFn) -> io::Result<(Vec<Segment>, Fi
                 "a segment is missing before offset {base}"
             )));
         }
-        let path = path(dir, base);
         let last = index + 1 == bases.len();
-        let size = fs::metadata(&path)?.len();
-        let mut file = BufReader::new(File::open(&path)?);
-        let Some(salt) = read_salt(&mut file)? else {
-            // Records are only written once the header is durable.
-            if last && size <= SEGMENT_HEADER {
-                fs::remove_file(&path)?;
-                segments.push(create(dir, base)?.1);
-                break;
-            }
-            return Err(corrupt(&path, 0));
-        };
-        let scan = scan(&mut file, size, salt)?;
-        if scan.bytes < size {
-            if !last || written_after(&path, scan.bytes, salt)? {
-                return Err(corrupt(&path, scan.bytes));
-            }
-            eprintln!(
-                "warning: cutting {} bytes of an unfinished write from {}",
-                size - scan.bytes,
-                path.display()
-            );
-            let file = OpenOptions::new().write(true).open(&path)?;
-            file.set_len(scan.bytes)?;
-            file.sync_all()?;
-        }
-        next = base + scan.records;
+        let found = recover_file(&path(dir, base), last, &mut |_, _| {})?;
+        next = base + found.records;
         segments.push(Segment {
             base,
-            bytes: scan.bytes,
-            salt,
+            bytes: found.bytes,
+            salt: found.salt,
         });
     }
 
@@ -165,7 +212,12 @@ struct Scan {
     bytes: u64,
 }
 
-fn scan(file: &mut impl Read, size: u64, salt: u32) -> io::Result<Scan> {
+fn scan(
+    file: &mut impl Read,
+    size: u64,
+    salt: u32,
+    visit: &mut dyn FnMut(u64, &[u8]),
+) -> io::Result<Scan> {
     let (mut records, mut bytes) = (0, SEGMENT_HEADER);
     let mut payload = Vec::new();
     while size - bytes >= HEADER {
@@ -179,6 +231,7 @@ fn scan(file: &mut impl Read, size: u64, salt: u32) -> io::Result<Scan> {
         if crc32c::crc32c(&payload) != header.payload_crc {
             break;
         }
+        visit(bytes, &payload);
         records += 1;
         bytes += HEADER + length;
     }

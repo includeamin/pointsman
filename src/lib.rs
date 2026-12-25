@@ -2,6 +2,7 @@
 
 pub mod binding;
 pub mod config;
+pub mod delivery;
 pub mod event;
 pub mod live;
 pub mod log;
