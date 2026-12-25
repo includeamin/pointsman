@@ -1,151 +1,93 @@
 # pointsman design
 
-Status: **proposed**. Nothing here is implemented yet.
+Status: **proposed**, not implemented.
 
-pointsman receives CloudEvents over HTTP, decides where each one goes from its attributes, and
-delivers it, in a single binary with one config file.
+A single binary that receives CloudEvents over HTTP, routes them by their attributes and
+delivers them. Where reliability conflicts with speed or footprint, reliability wins.
 
-## Goals
+**Assumes:** up to 10,000 events/s, under 64 KiB each, no ordering, one node with a persistent
+disk.
 
-High throughput and concurrency, a small footprint, reliable delivery and a lot of
-configurability, in that order only where they do not conflict. Where they do, **reliability
-wins**.
+**Guarantees:** an event answered `202` reaches every matched destination or its dead-letter
+file. Delivery is at least once, so receivers deduplicate on `source` + `id`. Losing the disk
+loses events.
 
-## Assumptions
-
-These are working assumptions. Changing one changes the design.
-
-| Assumption | Value |
-|---|---|
-| Load | up to 10,000 events per second |
-| Event size | under 64 KiB |
-| Ordering | not required |
-| Deployment | one node with a persistent disk |
-
-## Guarantees
-
-- **At least once.** An event that is answered `202 Accepted` is delivered to every destination
-  it matched, or ends up in that destination's dead-letter file.
-- **Duplicates happen**, after a crash or a sender's retry. Receivers deduplicate on `source`
-  plus `id`.
-- **No ordering**, not even per source.
-- **One node.** Events survive a crash or restart, not the loss of the disk. There is no
-  replication.
-
-## Data flow
+## Flow
 
 ```
-HTTP in -> validate -> match routes -> append to log -> fsync -> 202
-                                            |
-                          +-----------------+-----------------+
-                       worker A          worker B          worker C
-                    cursor, limit,     cursor, limit,    cursor, limit,
-                    retries, DLQ       retries, DLQ      retries, DLQ
+HTTP -> validate -> match -> append to log -> fsync -> 202
+                                  |
+                   one worker per destination, each with its own
+                   cursor, concurrency limit, retries and dead-letter file
 ```
 
 ## Ingest
 
-- CloudEvents 1.0 over HTTP, in binary and structured mode. Batched mode is not in the first
-  version.
-- Required attributes (`specversion`, `id`, `source`, `type`) are checked. `data` is never
-  parsed: binary mode passes the body through, and structured mode reads the envelope only.
-- Responses:
+CloudEvents 1.0, binary and structured mode (no batches yet). `data` is never parsed.
 
-| Case | Status |
+| Status | When |
 |---|---|
-| Stored | `202` |
-| Not a valid CloudEvent | `400` |
-| Missing or wrong token | `401` |
-| Too large | `413` |
-| No route matched | `422` |
-| Ingest queue full | `429` with `Retry-After` |
-| Disk limit reached or shutting down | `503` with `Retry-After` |
-
-An unmatched event is rejected, not silently dropped. A fallback route accepts everything else.
+| `202` | stored |
+| `400` / `401` / `413` | invalid / bad token / too large |
+| `422` | no route matched |
+| `429` | ingest queue full |
+| `503` | disk limit reached or shutting down |
 
 ## Routing
 
-- A route's `match` lists attributes. All of them must match. Extension attributes work too.
-- A value matches exactly, or with `*` wildcards.
-- An event goes to the union of the destinations of all matching routes, once each.
-- A route marked `fallback` applies only when no other route matches.
-- Routes are compiled at startup and **resolved at ingest**: the destinations are stored with
-  the event, so a later config change does not reroute events already accepted.
+- All attributes in `match` must match, exactly or with `*`.
+- An event goes to every destination of every matching route, once each.
+- A `fallback` route applies only when nothing else matches.
+- Destinations are resolved at ingest, so config changes don't reroute accepted events.
 
 ## Storage
 
-An append-only log in numbered segment files.
+Append-only segment files.
 
-- **Record:** length, CRC32C, destination names, CloudEvents attributes, content mode, body.
-- **Group commit:** one writer task takes whatever is waiting (for at most
-  `group_commit_wait`), appends it, calls `fsync` once and then answers all of those requests.
-- **New segments** also `fsync` the directory.
-- **If `fsync` or a write fails, the process exits.** After a failed `fsync` the kernel may have
-  dropped the data, so retrying could acknowledge events that were never stored.
-- **Recovery:** a bad record at the end of the newest segment is a torn write; it was never
-  acknowledged, so it is cut off. A bad record anywhere else is corruption, and pointsman
-  refuses to start rather than skip events silently.
-- **Cursors:** each destination records how far it has got, saved periodically by writing a
-  temporary file and renaming it. After a crash, the events since the last save are sent again.
-- **Cleanup:** a segment is deleted once every destination's cursor has passed it.
-
-With `durability: interval`, `fsync` runs on a timer instead. A process crash still loses
-nothing, but a power failure can lose events already acknowledged.
+- Records carry a CRC32C checksum. Concurrent writes share one `fsync` (group commit).
+- A failed write or `fsync` exits the process: the data may already be lost.
+- On recovery, a torn record at the end is cut off. Corruption anywhere else stops startup.
+- Each destination saves a cursor atomically. A segment is deleted once all cursors pass it.
+- `durability: interval` is faster, but a power failure can lose acknowledged events.
 
 ## Delivery
-
-- Each destination has its own worker and concurrency limit, so a slow one only falls behind on
-  disk.
-- An event is sent in the mode it arrived in. Redirects are not followed.
 
 | Result | Action |
 |---|---|
 | `2xx` | done |
-| `408`, `429`, `5xx`, timeout, connection error | retry with exponential backoff and jitter, honouring `Retry-After` |
-| any other status | dead-letter at once |
+| `408`, `429`, `5xx`, timeout, connection error | retry with backoff and jitter, honouring `Retry-After` |
+| anything else (redirects are not followed) | dead-letter |
 
-- An event waiting for a retry moves to the destination's **retry file**, so the cursor can
-  advance and one failing event does not keep old segments alive.
-- After `max_attempts` it goes to the **dead-letter file** (or is dropped, if configured).
-  Retry and dead-letter files count towards `max_disk`.
-- A destination removed from the config has its pending events moved to its dead-letter file at
-  startup.
-
-Note that a destination that is down for longer than the retry policy allows sends its backlog
-to the dead-letter file. Tools to inspect and replay it are a later milestone.
+Waiting events move to a retry file, so one failure doesn't pin old segments. After
+`max_attempts` they are dead-lettered or dropped. A destination removed from the config has its
+pending events dead-lettered.
 
 ## Configuration
 
-Everything has a default, so a minimal file is a destination and a route. Unknown keys and
-invalid values stop startup, and `pointsman check <file>` does the same without starting.
-`${NAME}` is replaced from the environment; an unset variable is an error.
+Everything has a default. Unknown keys stop startup, `pointsman check` validates a file, and
+`${NAME}` reads the environment.
 
 ```yaml
 server:
   listen: 0.0.0.0:8080
   max_event_size: 64KiB
   auth: { bearer_token: "${INGEST_TOKEN}" }
-
 storage:
   path: /var/lib/pointsman
   max_disk: 2GiB
   durability: fsync          # or: interval
   group_commit_wait: 2ms
-
-defaults:                    # every destination inherits these
+defaults:                    # per destination, overridable
   concurrency: 32
   timeout: 5s
   retry: { max_attempts: 10, backoff: 500ms, max_backoff: 5m }
   on_failure: dead_letter    # or: drop
-
 destinations:
-  billing:
-    url: http://billing:8000/events
+  billing: { url: "http://billing:8000/events" }
   audit:
     url: https://audit.internal/events
     concurrency: 4
     headers: { Authorization: "Bearer ${AUDIT_TOKEN}" }
-
 routes:
   - match: { type: "order.*", source: "/shop" }
     to: [billing, audit]
@@ -154,55 +96,32 @@ routes:
     fallback: true
 ```
 
-There are no scripts or transform plugins. Optional heavy parts, such as brokers, will be build
-features that the default binary leaves out.
-
-## Operations
-
-- `/healthz` (process is up), `/readyz` (accepting events) and `/metrics` (Prometheus):
-  accepted, rejected, delivered, retried and dead-lettered counts, backlog per destination and
-  disk used.
-- On `SIGTERM`: stop accepting, wait up to a timeout for requests in flight, save cursors.
-- Inbound TLS is left to a proxy in the first version. Outbound `https` uses rustls.
+No scripting or transform plugins. Heavy extras become optional build features.
 
 ## Implementation
 
-Rust, Tokio and hyper, few dependencies, a static binary in a near-empty image. Release builds
-use LTO and strip symbols.
+Rust, Tokio, hyper, rustls; a static binary with few dependencies. `/healthz`, `/readyz` and
+Prometheus `/metrics`. `SIGTERM` drains and saves cursors. Inbound TLS is left to a proxy.
 
-## Targets
+**Targets (unmeasured):** binary under 10 MB, idle memory under 20 MB, 10,000 durable 1 KiB
+events/s on one SSD.
 
-These are targets to measure, not results.
-
-| Measure | Target |
-|---|---|
-| Binary size | under 10 MB |
-| Idle memory | under 20 MB |
-| Throughput, 1 KiB events, `durability: fsync`, one SSD | 10,000 events per second |
-
-## Testing
-
-- Kill the process at random points under load, then check every acknowledged event arrives.
-- Truncate and corrupt segment files, and check recovery behaves as above.
-- Inject disk-full and write errors.
-- Run benchmarks from the first milestone that stores events.
+**Testing:** kill under load and check nothing acknowledged is lost; corrupt segments; inject
+disk errors.
 
 ## Milestones
 
-1. Config, validation, matching and `pointsman check`.
-2. The log: append, group commit, recovery, with the crash tests and first benchmark.
-3. HTTP ingest.
-4. Delivery, cursors, retries and dead-letter.
-5. Metrics, health, shutdown, Docker image.
+1. Config, validation, matching, `check`
+2. Log, crash tests, first benchmark
+3. HTTP ingest
+4. Delivery, retries, dead-letter
+5. Metrics, shutdown, Docker image
 
-Later, only if asked for: dead-letter replay, route reload without restart, a JSON Schema for
-the config, broker destinations, a PostgreSQL outbox source, ordering by key.
+Later, if asked for: dead-letter replay, config reload, brokers, a PostgreSQL outbox source,
+ordering.
 
-## Alternatives considered
+## Why our own log
 
-- **SQLite** for storage: very well proven, but a C dependency and more work per event than an
-  append and a cursor need.
-- **redb:** pure Rust, but a general key-value store where only a log is needed.
-
-The cost of our own log is that crash recovery is ours to get right. If the crash tests show we
-cannot, switching to SQLite is the fallback, so storage sits behind a small interface.
+It needs only append and cursors, while SQLite adds a C dependency and more work per event, and
+redb is a general store. Crash recovery is then ours to get right, so storage sits behind an
+interface with SQLite as the fallback.
