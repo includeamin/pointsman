@@ -179,7 +179,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         concurrency: 32,
         timeout: Duration::from_secs(5),
         retry: Retry {
-            max_attempts: 10,
+            max_attempts: 25,
             backoff: Duration::from_millis(500),
             max_backoff: Duration::from_secs(300),
         },

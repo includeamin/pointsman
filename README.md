@@ -29,9 +29,9 @@ The full proposal is in [docs/design.md](docs/design.md).
 - Deliver **at least once**: accept an event only after it is stored in a local queue on disk,
   retry failed deliveries, and keep those that never succeed in a dead-letter file.
 
-**Watch the retry settings:** by default an event is given up on after ten attempts, which span
-only two to four minutes. Raise `retry.max_attempts` to ride out longer outages. Events given up
-on are written to `dead/<destination>.jsonl`, and nothing replays them yet.
+**Watch the retry settings:** by default an event is given up on after 25 attempts, which span
+about an hour. Raise `retry.max_attempts` to ride out longer outages. Events given up on are
+written to `dead/<destination>.jsonl`, and nothing replays them yet.
 
 A sketch of the configuration (see [pointsman.example.yaml](pointsman.example.yaml)):
 

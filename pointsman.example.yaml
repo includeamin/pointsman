@@ -11,7 +11,7 @@ storage:
 defaults:                    # per destination, overridable
   concurrency: 32
   timeout: 5s
-  retry: { max_attempts: 10, backoff: 500ms, max_backoff: 5m }
+  retry: { max_attempts: 25, backoff: 500ms, max_backoff: 5m }
   on_failure: dead_letter    # or: drop
 destinations:
   billing: { url: "http://billing:8000/events" }
