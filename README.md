@@ -3,7 +3,8 @@
 A small, config-driven [CloudEvents](https://cloudevents.io) router in a single binary: no
 Kubernetes, no sidecar.
 
-> **Status: planning.** Nothing is routed yet. This repository holds the plan and a skeleton.
+> **Status: early.** Nothing is routed yet. What works is checking a config:
+> `cargo run -- check pointsman.example.yaml` (with `INGEST_TOKEN` and `AUDIT_TOKEN` set).
 
 A pointsman is the person who switches the rail points to send each train down the right track.
 
@@ -17,7 +18,7 @@ The full proposal is in [docs/design.md](docs/design.md).
 - Deliver **at least once**: accept an event only after it is stored in a local queue on disk,
   retry failed deliveries, and keep those that never succeed in a dead-letter file.
 
-A sketch of the configuration (not implemented, and likely to change):
+A sketch of the configuration (see [pointsman.example.yaml](pointsman.example.yaml)):
 
 ```yaml
 routes:

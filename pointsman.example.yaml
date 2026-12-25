@@ -1,0 +1,27 @@
+# Check with `pointsman check pointsman.example.yaml` (INGEST_TOKEN and AUDIT_TOKEN must be set).
+server:
+  listen: 0.0.0.0:8080
+  max_event_size: 64KiB
+  auth: { bearer_token: "${INGEST_TOKEN}" }
+storage:
+  path: /var/lib/pointsman
+  max_disk: 2GiB
+  durability: fsync          # or: interval
+  group_commit_wait: 2ms
+defaults:                    # per destination, overridable
+  concurrency: 32
+  timeout: 5s
+  retry: { max_attempts: 10, backoff: 500ms, max_backoff: 5m }
+  on_failure: dead_letter    # or: drop
+destinations:
+  billing: { url: "http://billing:8000/events" }
+  audit:
+    url: https://audit.internal/events
+    concurrency: 4
+    headers: { Authorization: "Bearer ${AUDIT_TOKEN}" }
+routes:
+  - match: { type: "order.*", source: "/shop" }
+    to: [billing, audit]
+  - match: {}
+    to: [audit]
+    fallback: true
