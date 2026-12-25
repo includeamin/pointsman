@@ -1,0 +1,12 @@
+[package]
+name = "pointsman"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "A small, config-driven CloudEvents router in one binary."
+repository = "https://github.com/includeamin/pointsman"
+readme = "README.md"
+keywords = ["cloudevents", "router", "events"]
+publish = false
+
+[dependencies]
