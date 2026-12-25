@@ -236,3 +236,16 @@ fn destination_names_must_differ_by_more_than_case() {
     let problems = errors(&text);
     assert!(problems.contains("only in case"), "{problems}");
 }
+
+#[test]
+fn headers_that_frame_the_request_cannot_be_set() {
+    for header in ["Content-Length", "transfer-encoding", "host"] {
+        let url = "url: 'http://billing:8000/events'";
+        let text = MINIMAL.replace(url, &format!("{url}, headers: {{ {header}: '1' }}"));
+        let problems = errors(&text);
+        assert!(
+            problems.contains("set by pointsman"),
+            "{header}: {problems}"
+        );
+    }
+}

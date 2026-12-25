@@ -4,7 +4,7 @@
 //! together share a sync. A record is acknowledged, and visible to readers, only after that.
 
 mod cursors;
-mod segment;
+pub(crate) mod segment;
 mod writer;
 
 use std::collections::BTreeMap;
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::config::{Durability, Storage};
 
@@ -108,6 +108,10 @@ struct Shared {
     segments: Mutex<Vec<segment::Segment>>,
     /// The offset after the last stored record.
     next: AtomicU64,
+    /// Tells readers there is more.
+    committed: watch::Sender<u64>,
+    /// Bytes of other files that count against the disk limit.
+    other_bytes: AtomicU64,
 }
 
 impl Shared {
@@ -117,6 +121,7 @@ impl Shared {
 }
 
 pub struct Log {
+    dir: PathBuf,
     shared: Arc<Shared>,
     requests: Option<SyncSender<writer::Request>>,
     writer: Option<JoinHandle<()>>,
@@ -152,14 +157,17 @@ impl Log {
             log_dir,
             segments: Mutex::new(segments),
             next: AtomicU64::new(next),
+            committed: watch::Sender::new(next),
+            other_bytes: AtomicU64::new(0),
         });
         let (requests, incoming) = sync_channel(options.queue);
-        let writer = writer::Writer::new(shared.clone(), active, options);
+        let writer = writer::Writer::new(shared.clone(), active, options.clone());
         let writer = std::thread::Builder::new()
             .name("log-writer".into())
             .spawn(move || writer.run(incoming))?;
 
         Ok(Log {
+            dir: options.dir,
             shared,
             requests: Some(requests),
             writer: Some(writer),
@@ -183,6 +191,24 @@ impl Log {
     /// The offset the next committed record will get.
     pub fn next_offset(&self) -> u64 {
         self.shared.next.load(Ordering::Acquire)
+    }
+
+    /// The directory the log was opened in.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Changes whenever records are stored.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.shared.committed.subscribe()
+    }
+
+    /// Records that other files counted against the disk limit went from `before` to `now`
+    /// bytes.
+    pub fn count_other_files(&self, before: u64, now: u64) {
+        // Added first, so that the total never dips below zero.
+        self.shared.other_bytes.fetch_add(now, Ordering::Relaxed);
+        self.shared.other_bytes.fetch_sub(before, Ordering::Relaxed);
     }
 
     pub fn reader(&self, from: u64) -> Reader {
@@ -230,6 +256,6 @@ impl Drop for Log {
 }
 
 /// Makes a file's creation, renaming or removal durable.
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }

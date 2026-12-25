@@ -1,7 +1,7 @@
 # pointsman design
 
-Status: **in progress**. Config, matching, the event log and HTTP ingest
-are built (milestones 1 to 3). Nothing is delivered yet.
+Status: **in progress**. Milestones 1 to 4 are built: events are received,
+stored and delivered. Reload, metrics, clean shutdown and an image are not.
 
 A single binary that receives CloudEvents over HTTP, routes them by their attributes and
 delivers them. Where reliability conflicts with speed or footprint, reliability wins.
@@ -65,11 +65,24 @@ Append-only segment files.
 |---|---|
 | `2xx` | done |
 | `408`, `429`, `5xx`, timeout, connection error | retry with backoff and jitter, honouring `Retry-After` |
-| anything else (redirects are not followed) | dead-letter |
+| anything else (redirects are not followed) | give up |
 
-Waiting events move to a retry file, so one failure doesn't pin old segments. After
-`max_attempts` they are dead-lettered or dropped. Startup is refused if a destination with pending events is
-missing from the config; `--drop-removed` starts anyway and dead-letters them.
+Giving up, then or after `max_attempts`, means dead-lettering the event, or dropping it with
+`on_failure: drop`.
+
+- The wait doubles from `backoff` up to `max_backoff`, then is shortened at random by up to
+  half. A longer `Retry-After` is honoured, up to an hour.
+- **With the defaults, ten attempts span only two to four minutes.** A longer outage
+  dead-letters events, and nothing replays them yet.
+- A waiting event moves to the destination's retry journal, so one failure doesn't pin old
+  segments.
+- A dead letter is one line of JSON in `dead/<destination>.jsonl`: time, reason, attempts,
+  content mode, attributes and the body in base64.
+- Retry journals and dead letters count towards `max_disk`.
+- Cursors are saved every 200 ms, so a crash re-sends what was delivered since.
+- Startup is refused if a destination with pending events is missing from the config;
+  `--drop-removed` starts anyway and dead-letters them.
+- HTTPS destinations are checked against the system's certificates, or `SSL_CERT_FILE`.
 
 ## Configuration
 
@@ -150,7 +163,7 @@ Over HTTP on the same machine, clients and server sharing four cores, `fsync`
 | p99 ms | 21 | 24 | 38 | 79 |
 
 So the durable target needs a couple of hundred requests in flight on this machine. The release
-binary is 3.2 MB and uses 2 MB of memory when idle, both before delivery and TLS are built.
+binary is 5.9 MB and uses under 8 MB of memory when idle, with delivery and TLS built in.
 
 A burst of new connections can overflow the listen queue, which the operating system caps
 (`somaxconn`, 128 by default on macOS).
