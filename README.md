@@ -59,6 +59,18 @@ then, **events are delivered in no guaranteed order**.
 
 Storing events for replay, transforming payloads, and workflow orchestration.
 
+## Contributing
+
+A change is two pull requests that link to each other: one here, with its tests and documents, and
+one in [marshalyard/docs](https://github.com/marshalyard/docs) that adds an entry to
+`src/changes/pointsman.md`. Put the docs link in the description here; CI checks for it.
+
+Using Claude Code is optional. To have it follow these steps, trust the folder, then run once:
+
+```sh
+claude plugin install marshalyard@marshalyard --scope project
+```
+
 ## License
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.

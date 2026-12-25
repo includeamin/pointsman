@@ -1,0 +1,7 @@
+{
+  "extraKnownMarketplaces": {
+    "marshalyard": { "source": { "source": "github", "repo": "marshalyard/toolkit" } }
+  },
+  "enabledPlugins": { "marshalyard@marshalyard": true },
+  "attribution": { "commit": "", "pr": "", "sessionUrl": false }
+}
