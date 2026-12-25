@@ -4,12 +4,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::signal::unix::{signal, Signal, SignalKind};
+use tokio::sync::oneshot;
 
 use pointsman::config::Config;
 use pointsman::delivery::{self, Delivery};
 use pointsman::live::Live;
 use pointsman::log::{Log, Options};
+use pointsman::metrics;
 use pointsman::server::Server;
 
 fn main() -> ExitCode {
@@ -30,6 +32,8 @@ fn main() -> ExitCode {
     }
 }
 
+/// How long stopping may take before what is unfinished is left for the next start.
+const GRACE: Duration = Duration::from_secs(25);
 /// How often a watched config file is looked at. A change is applied once it reads the same
 /// twice, so that a file is not loaded half written.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
@@ -88,16 +92,58 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         let server = Server::bind(config.clone(), log.clone())
             .await
             .map_err(|error| format!("cannot listen: {error}"))?;
-        let delivery = delivery::start(config.clone(), log, drop_removed)
+        let mut delivery = delivery::start(config.clone(), log.clone(), drop_removed)
             .map_err(|error| error.to_string())?;
-        // Installed before saying we are listening; until then a hang-up ends the process.
-        let hang_up = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
+        // Installed before saying we are listening; until then a signal ends the process.
+        let install = |kind| signal(kind).map_err(|error| error.to_string());
+        let hang_up = install(SignalKind::hangup())?;
+        let mut end = End {
+            terminate: install(SignalKind::terminate())?,
+            interrupt: install(SignalKind::interrupt())?,
+        };
+        for result in ["applied", "refused"] {
+            let labels = format!("result=\"{result}\"");
+            log.metrics().add(metrics::RELOADS, &labels, 0);
+        }
         let address = server.local_addr().map_err(|error| error.to_string())?;
         eprintln!("listening on {address}");
-        tokio::spawn(server.run());
-        reload_when_asked(path, text, &config, delivery, hang_up).await;
+        let (stop_server, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(server.run_until(async {
+            let _ = stopped.await;
+        }));
+
+        tokio::select! {
+            () = reload_when_asked(path, text, &config, &log, &mut delivery, hang_up) => {}
+            () = end.asked() => {}
+        }
+
+        eprintln!("stopping");
+        let _ = stop_server.send(());
+        let finish = async { tokio::join!(server, delivery.shutdown()) };
+        tokio::select! {
+            _ = finish => {}
+            () = tokio::time::sleep(GRACE) => {
+                eprintln!("warning: still busy; unfinished deliveries will be sent again");
+            }
+            () = end.asked() => eprintln!("stopping at once"),
+        }
         Ok(())
     })
+}
+
+/// The signals that ask the process to stop.
+struct End {
+    terminate: Signal,
+    interrupt: Signal,
+}
+
+impl End {
+    async fn asked(&mut self) {
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
 }
 
 /// Reloads on `SIGHUP`, and when the file changes if `server.watch_config` is set. Never returns.
@@ -105,8 +151,9 @@ async fn reload_when_asked(
     path: &str,
     mut applied: String,
     config: &Live<Config>,
-    mut delivery: Delivery,
-    mut hang_up: tokio::signal::unix::Signal,
+    log: &Log,
+    delivery: &mut Delivery,
+    mut hang_up: Signal,
 ) {
     let mut tick = tokio::time::interval(WATCH_EVERY);
     let mut changed: Option<String> = None;
@@ -142,6 +189,12 @@ async fn reload_when_asked(
             }
             Err(problem) => Err(problem),
         };
+        let result = if outcome.is_ok() {
+            "result=\"applied\""
+        } else {
+            "result=\"refused\""
+        };
+        log.metrics().add(metrics::RELOADS, result, 1);
         match outcome {
             Ok(()) => eprintln!("reloaded the config"),
             Err(problem) => eprintln!("reload refused, keeping the old config:\n{problem}"),

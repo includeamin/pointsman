@@ -101,6 +101,10 @@ fn request(destination: &Destination, record: Record) -> Result<Request<Full<Byt
             }
         }
     }
+    for (name, text) in &record.trace {
+        let header = HeaderName::try_from(name).map_err(|_| format!("bad header `{name}`"))?;
+        headers.insert(header, value(name, text)?);
+    }
     for (name, text) in &destination.headers {
         let header = HeaderName::try_from(name).map_err(|_| format!("bad header `{name}`"))?;
         headers.insert(header, value(name, text)?);

@@ -5,8 +5,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 A small, config-driven [CloudEvents](https://cloudevents.io) router in a single binary: no
 Kubernetes, no sidecar.
 
-> **Status: early.** Events are received, stored and delivered, but there are no metrics or
-> clean shutdown yet, and it has not run in production anywhere.
+> **Status: early.** Events are received, stored and delivered, but there is no release or
+> container image yet, and it has not run in production anywhere.
 
 ```sh
 export INGEST_TOKEN=secret AUDIT_TOKEN=secret
@@ -34,6 +34,9 @@ The full proposal is in [docs/design.md](docs/design.md).
 **Change the config without restarting:** send `SIGHUP`, or set `server.watch_config: true` to
 apply changes to the file as they are saved. A config that is invalid or would strand events is
 refused, and the old one stays.
+
+**Watch it:** `/healthz`, `/readyz` and Prometheus `/metrics` are served next to `/events`,
+without a token, so limit who can reach that address. `SIGTERM` stops it cleanly.
 
 **Watch the retry settings:** by default an event is given up on after 25 attempts, which span
 about an hour. Raise `retry.max_attempts` to ride out longer outages. Events given up on are

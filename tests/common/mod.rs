@@ -200,6 +200,7 @@ impl Gateway {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .into(),
             body: body.as_bytes().to_vec(),
+            trace: Default::default(),
         });
     }
 

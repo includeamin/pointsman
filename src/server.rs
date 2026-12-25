@@ -1,13 +1,16 @@
 //! The HTTP server that accepts events.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{ALLOW, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, WWW_AUTHENTICATE};
+use http::header::{
+    ALLOW, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, WWW_AUTHENTICATE,
+};
 use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
@@ -15,12 +18,13 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 
 use crate::binding;
 use crate::config::Config;
 use crate::live::Live;
 use crate::log::{AppendError, Log};
+use crate::metrics;
 use crate::record::Record;
 use crate::route;
 
@@ -61,12 +65,28 @@ impl Server {
 
     /// Accepts connections until the task is dropped.
     pub async fn run(self) {
+        self.run_until(std::future::pending()).await;
+    }
+
+    /// Accepts connections until `stop` completes, then returns once the requests already in
+    /// progress have been answered.
+    pub async fn run_until(self, stop: impl Future<Output = ()>) {
         let free = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let (stopping, stopped) = watch::channel(false);
+        let mut stop = std::pin::pin!(stop);
         loop {
-            let permit = free.clone().acquire_owned().await;
-            match self.listener.accept().await {
+            let accepted = async {
+                let permit = free.clone().acquire_owned().await;
+                (permit, self.listener.accept().await)
+            };
+            let (permit, accepted) = tokio::select! {
+                accepted = accepted => accepted,
+                () = &mut stop => break,
+            };
+            match accepted {
                 Ok((stream, _)) => {
-                    let connection = serve(stream, self.state.clone(), self.body_timeout);
+                    let state = self.state.clone();
+                    let connection = serve(stream, state, self.body_timeout, stopped.clone());
                     tokio::spawn(async move {
                         connection.await;
                         drop(permit);
@@ -79,21 +99,92 @@ impl Server {
                 }
             }
         }
+        // Closed first, so that new clients are refused rather than left waiting.
+        drop(self.listener);
+        let _ = stopping.send(true);
+        let all = u32::try_from(MAX_CONNECTIONS).expect("a small number");
+        let _ = free.acquire_many(all).await;
     }
 }
 
-async fn serve(stream: TcpStream, state: State, body_timeout: Duration) {
+async fn serve(
+    stream: TcpStream,
+    state: State,
+    body_timeout: Duration,
+    mut stopping: watch::Receiver<bool>,
+) {
     let service = service_fn(move |request| {
         let state = state.clone();
-        async move { Ok::<_, Infallible>(handle(state, body_timeout, request).await) }
+        async move { Ok::<_, Infallible>(respond(state, body_timeout, request).await) }
     });
-    // An error here is the client going away or not speaking HTTP.
-    let _ = http1::Builder::new()
+    let mut builder = http1::Builder::new();
+    builder
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
-        .max_buf_size(MAX_HEAD)
-        .serve_connection(TokioIo::new(stream), service)
-        .await;
+        .max_buf_size(MAX_HEAD);
+    let mut connection = std::pin::pin!(builder.serve_connection(TokioIo::new(stream), service));
+    // An error here is the client going away or not speaking HTTP.
+    tokio::select! {
+        _ = connection.as_mut() => {}
+        _ = stopping.changed() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+}
+
+async fn respond(
+    state: State,
+    body_timeout: Duration,
+    request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let path = request.uri().path();
+    if matches!(path, "/healthz" | "/readyz" | "/metrics") {
+        if request.method() != Method::GET {
+            let response = answer(StatusCode::METHOD_NOT_ALLOWED, "only GET is served");
+            return with(response, ALLOW, "GET");
+        }
+        return match path {
+            "/healthz" => answer(StatusCode::OK, "ok"),
+            "/readyz" => readiness(&state),
+            _ => {
+                let text = state.log.metrics().render(gauges(&state));
+                let response = answer(StatusCode::OK, &text);
+                with(response, CONTENT_TYPE, "text/plain; version=0.0.4")
+            }
+        };
+    }
+    let posting = path == PATH;
+    let log = state.log.clone();
+    let response = handle(state, body_timeout, request).await;
+    if posting {
+        let status = format!("status=\"{}\"", response.status().as_u16());
+        log.metrics().add(metrics::INGEST, &status, 1);
+    }
+    response
+}
+
+/// Not ready when there may be no room for the next event.
+fn readiness(state: &State) -> Response<Full<Bytes>> {
+    let largest = state.config.get().server.max_event_size;
+    if state.log.used_bytes().saturating_add(largest) > state.log.max_disk() {
+        return answer(StatusCode::SERVICE_UNAVAILABLE, "the disk limit is reached");
+    }
+    answer(StatusCode::OK, "ok")
+}
+
+fn gauges(state: &State) -> Vec<(&'static str, String, u64)> {
+    let log = &state.log;
+    let mut gauges = vec![
+        (metrics::DISK_USED, String::new(), log.used_bytes()),
+        (metrics::DISK_LIMIT, String::new(), log.max_disk()),
+    ];
+    let next = log.next_offset();
+    for name in state.config.get().destinations.keys() {
+        let unread = next.saturating_sub(log.cursor(name).unwrap_or(0));
+        gauges.push((metrics::UNREAD, metrics::destination(name), unread));
+    }
+    gauges
 }
 
 async fn handle(
@@ -140,6 +231,13 @@ async fn handle(
         }
     };
 
+    let trace = ["traceparent", "tracestate"]
+        .into_iter()
+        .filter_map(|name| {
+            let value = head.headers.get(name)?.to_str().ok()?;
+            Some((name.to_string(), value.to_string()))
+        })
+        .collect();
     let event = match binding::parse(&head.headers, body) {
         Ok(event) => event,
         Err(problem) => return answer(StatusCode::BAD_REQUEST, &problem),
@@ -156,6 +254,7 @@ async fn handle(
             mode: event.mode,
             attributes: event.attributes.all().clone(),
             body: event.body,
+            trace,
         };
         Some(state.log.append(record.encode()))
     });

@@ -187,6 +187,7 @@ fn a_new_disk_limit_applies_at_once() {
         mode: pointsman::binding::Mode::Binary,
         attributes: Default::default(),
         body: vec![b'x'; 3000],
+        trace: Default::default(),
     }
     .encode();
     let store = |gateway: &Gateway| gateway.log.append(record.clone()).unwrap().wait();

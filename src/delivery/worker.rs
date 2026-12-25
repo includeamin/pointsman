@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::watch;
 use tokio::task::{spawn_blocking, JoinError, JoinSet};
 use tokio::time::MissedTickBehavior;
 
@@ -15,6 +16,7 @@ use super::send::{self, HttpClient, Outcome};
 use crate::config::{Config, Destination, OnFailure};
 use crate::live::Live;
 use crate::log::{Log, Reader};
+use crate::metrics;
 use crate::record::Record;
 
 /// How often the cursor is saved. Events finished since then are sent again after a crash.
@@ -75,6 +77,8 @@ pub(super) struct Worker {
     waiting: Arc<AtomicUsize>,
     in_flight: JoinSet<Attempt>,
     failing: bool,
+    /// Set when the process is stopping.
+    stopping: watch::Receiver<bool>,
 }
 
 fn task(problem: JoinError) -> io::Error {
@@ -101,13 +105,25 @@ impl Worker {
         client: HttpClient,
         store: Store,
         waiting: Arc<AtomicUsize>,
+        stopping: watch::Receiver<bool>,
     ) -> Self {
         let saved = log.cursor(&name).unwrap_or(0);
         let counted = store.bytes();
         log.count_other_files(0, counted);
         waiting.store(store.journal.len(), Ordering::Release);
+        let labels = metrics::destination(&name);
+        let pending = store.journal.len() as u64;
+        log.metrics()
+            .set(metrics::RETRIES_PENDING, &labels, pending);
+        for result in ["delivered", "failed", "rejected"] {
+            let labels = format!("{labels},result=\"{result}\"");
+            log.metrics().add(metrics::DELIVERIES, &labels, 0);
+        }
+        log.metrics().add(metrics::DEAD_LETTERED, &labels, 0);
+        log.metrics().add(metrics::DROPPED, &labels, 0);
         Self {
             waiting,
+            stopping,
             reader: log.reader(saved),
             position: saved,
             name,
@@ -137,6 +153,23 @@ impl Worker {
         self.counted
     }
 
+    fn counted_attempt(&self, result: &str) {
+        let labels = format!("{},result=\"{result}\"", metrics::destination(&self.name));
+        self.log.metrics().add(metrics::DELIVERIES, &labels, 1);
+    }
+
+    /// Waits for what is being sent and records how it ended, starting nothing new.
+    async fn finish(&mut self, destination: &Destination) -> io::Result<()> {
+        while let Some(first) = self.in_flight.join_next().await {
+            let mut finished = vec![first.map_err(task)?];
+            while let Some(next) = self.in_flight.try_join_next() {
+                finished.push(next.map_err(task)?);
+            }
+            self.settle(destination, finished).await?;
+        }
+        self.save_progress().await
+    }
+
     async fn deliver(&mut self) -> io::Result<()> {
         let mut committed = self.log.subscribe();
         let mut tick = tokio::time::interval(TICK);
@@ -147,6 +180,9 @@ impl Worker {
             let Some(destination) = config.destinations.get(&self.name) else {
                 return Ok(());
             };
+            if *self.stopping.borrow() {
+                return self.finish(destination).await;
+            }
             // Marked as seen before reading, so that nothing stored meanwhile is missed.
             committed.borrow_and_update();
             let more = self.fill(destination)?;
@@ -156,7 +192,15 @@ impl Worker {
                 .next_due()
                 .map(|due| Duration::from_millis(due.saturating_sub(now())));
 
+            let mut stopping = self.stopping.clone();
             tokio::select! {
+                () = async move {
+                    // Nobody left to say stop is not the same as being told to.
+                    let abandoned = stopping.wait_for(|stop| *stop).await.is_err();
+                    if abandoned {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
                 Some(first) = self.in_flight.join_next() => {
                     let mut finished = vec![first.map_err(task)?];
                     while let Some(next) = self.in_flight.try_join_next() {
@@ -228,7 +272,7 @@ impl Worker {
         destination: &Destination,
         finished: Vec<Attempt>,
     ) -> io::Result<()> {
-        let store = self.store.as_mut().expect("not being written");
+        let labels = metrics::destination(&self.name);
         let mut settled = Vec::new();
         for attempt in finished {
             let Attempt {
@@ -240,6 +284,12 @@ impl Worker {
             if let Source::Log(offset) = source {
                 settled.push(offset);
             }
+            self.counted_attempt(match outcome {
+                Outcome::Delivered => "delivered",
+                Outcome::Failed { .. } => "failed",
+                Outcome::Rejected { .. } => "rejected",
+            });
+            let store = self.store.as_mut().expect("not being written");
             let (reason, retry_after) = match outcome {
                 Outcome::Delivered => {
                     if self.failing {
@@ -273,6 +323,9 @@ impl Worker {
                 _ => {
                     if destination.on_failure == OnFailure::DeadLetter {
                         store.dead.add(&decode(&record)?, number, &reason);
+                        self.log.metrics().add(metrics::DEAD_LETTERED, &labels, 1);
+                    } else {
+                        self.log.metrics().add(metrics::DROPPED, &labels, 1);
                     }
                     if let Source::Journal(id) = source {
                         store.journal.done(id);
@@ -291,6 +344,10 @@ impl Worker {
         written?;
         self.count(store.bytes());
         self.waiting.store(store.journal.len(), Ordering::Release);
+        let pending = store.journal.len() as u64;
+        self.log
+            .metrics()
+            .set(metrics::RETRIES_PENDING, &labels, pending);
         self.store = Some(store);
         // Only now is it safe for the cursor to pass them.
         for offset in settled {

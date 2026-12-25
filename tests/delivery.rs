@@ -31,6 +31,7 @@ fn a_binary_event_is_delivered_in_binary_mode_with_the_configured_headers() {
         mode: Mode::Binary,
         attributes: attributes.map(|(k, v)| (k.into(), v.into())).into(),
         body: b"{\"n\": 1}".to_vec(),
+        trace: Default::default(),
     });
     eventually("delivered", || receiver.requests().len() == 1);
     let got = &receiver.requests()[0];
@@ -58,6 +59,7 @@ fn a_structured_event_is_delivered_as_received() {
         mode: Mode::Structured,
         attributes: [("type".into(), "t".into())].into(),
         body: body.clone(),
+        trace: Default::default(),
     });
     eventually("delivered", || receiver.requests().len() == 1);
     let got = &receiver.requests()[0];
@@ -310,6 +312,7 @@ fn events_stored_for_a_destination_that_never_ran_count_as_waiting() {
         mode: Mode::Binary,
         attributes: Default::default(),
         body: vec![],
+        trace: Default::default(),
     };
     log.append(record.encode()).unwrap().wait().unwrap();
     drop(log);
@@ -340,6 +343,7 @@ fn dead_letters_count_against_the_disk_limit() {
         mode: Mode::Binary,
         attributes: Default::default(),
         body: vec![b'x'; 300],
+        trace: Default::default(),
     }
     .encode();
     let mut accepted = 0;

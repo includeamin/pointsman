@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
 use crate::config::{Durability, Storage};
+use crate::metrics::Metrics;
 
 pub use segment::Reader;
 
@@ -128,6 +129,8 @@ pub struct Log {
     writer: Option<JoinHandle<()>>,
     cursor_dir: PathBuf,
     cursors: Mutex<BTreeMap<String, u64>>,
+    /// Kept here because everything that counts something already holds the log.
+    metrics: Metrics,
     // Released last, after the writer has finished.
     _lock: File,
 }
@@ -175,6 +178,7 @@ impl Log {
             writer: Some(writer),
             cursor_dir,
             cursors: Mutex::new(cursors),
+            metrics: Metrics::default(),
             _lock: lock,
         })
     }
@@ -199,6 +203,20 @@ impl Log {
             .send(writer::Request { record: None, done })
             .map_err(|_| AppendError::Stopped)?;
         Pending(pending).wait().map(drop)
+    }
+
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
+    /// Bytes counted against the disk limit.
+    pub fn used_bytes(&self) -> u64 {
+        let segments: u64 = self.shared.segments().iter().map(|s| s.bytes).sum();
+        segments + self.shared.other_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn max_disk(&self) -> u64 {
+        self.shared.max_disk.load(Ordering::Relaxed)
     }
 
     /// Changes the disk limit.

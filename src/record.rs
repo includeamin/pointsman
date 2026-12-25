@@ -14,6 +14,8 @@ pub struct Record {
     pub mode: Mode,
     pub attributes: BTreeMap<String, String>,
     pub body: Vec<u8>,
+    /// The `traceparent` and `tracestate` headers it arrived with, to be passed on.
+    pub trace: BTreeMap<String, String>,
 }
 
 /// The first byte of every record.
@@ -23,6 +25,13 @@ const VERSION: u8 = 1;
 struct Meta<'a> {
     to: Cow<'a, [String]>,
     attributes: Cow<'a, BTreeMap<String, String>>,
+    // Absent from records written before this was kept.
+    #[serde(default, skip_serializing_if = "no_entries")]
+    trace: Cow<'a, BTreeMap<String, String>>,
+}
+
+fn no_entries(map: &BTreeMap<String, String>) -> bool {
+    map.is_empty()
 }
 
 impl Record {
@@ -32,6 +41,7 @@ impl Record {
         let meta = Meta {
             to: Cow::Borrowed(&self.to),
             attributes: Cow::Borrowed(&self.attributes),
+            trace: Cow::Borrowed(&self.trace),
         };
         let meta = serde_json::to_vec(&meta).expect("strings always serialize");
         let length = u32::try_from(meta.len()).expect("headers are far below 4 GiB");
@@ -68,6 +78,7 @@ impl Record {
             mode,
             attributes: meta.attributes.into_owned(),
             body: body.to_vec(),
+            trace: meta.trace.into_owned(),
         })
     }
 }

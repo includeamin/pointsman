@@ -1,8 +1,8 @@
 # pointsman design
 
 Status: **in progress**. Milestones 1 to 4 are built: events are received,
-stored and delivered. Of milestone 5, reload is built; metrics, clean shutdown, the dead-letter
-size limit and an image are not.
+stored and delivered. Of milestone 5, reload, metrics, health and clean shutdown are built; the
+dead-letter size limit and an image are not.
 
 A single binary that receives CloudEvents over HTTP, routes them by their attributes and
 delivers them. Where reliability conflicts with speed or footprint, reliability wins.
@@ -148,10 +148,24 @@ once it has read the same for a second.
 - Only the config file is watched. The environment of a running process can't change, so rotate
   secrets with `${file:...}` and send `SIGHUP`.
 
+## Operating
+
+- `GET /healthz` answers while the process runs. `GET /readyz` is `503` when there may be no room
+  on disk for the next event.
+- `GET /metrics`, in the Prometheus format: requests by status, delivery attempts by result,
+  dead-lettered and dropped events, retries pending, records unread, disk used and reloads.
+- These three need no token and are served on the same address as `/events`, so limit who can
+  reach it.
+- On `SIGTERM` or `SIGINT` it stops accepting, finishes requests and deliveries in progress,
+  saves cursors and exits. After 25 seconds, or a second signal, it exits anyway, and what was
+  unfinished is sent again on the next start.
+- The `traceparent` and `tracestate` headers of a request are stored and sent with the event.
+  pointsman creates no spans of its own.
+
 ## Implementation
 
-Rust, Tokio, hyper, rustls; a static binary with few dependencies. `/healthz`, `/readyz` and
-Prometheus `/metrics`. `SIGTERM` drains and saves cursors. Inbound TLS is left to a proxy.
+Rust, Tokio, hyper, rustls; a static binary with few dependencies. Inbound TLS is left to a
+proxy.
 
 **Targets:** binary under 10 MB and idle memory under 20 MB, and 10,000
 durable 1 KiB events/s on one SSD.

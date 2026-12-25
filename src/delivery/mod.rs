@@ -16,11 +16,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::live::Live;
 use crate::log::{sync_dir, Log};
+use crate::metrics;
 use dead::DeadLetters;
 use journal::Journal;
 use send::HttpClient;
@@ -40,6 +42,7 @@ pub struct Delivery {
     workers: BTreeMap<String, Running>,
     /// Bytes counted against the disk limit for destinations that are not configured.
     retired: BTreeMap<String, u64>,
+    stopping: watch::Sender<bool>,
 }
 
 struct Running {
@@ -79,6 +82,7 @@ pub fn start(config: Arc<Live<Config>>, log: Arc<Log>, drop_removed: bool) -> io
         trusts_any,
         workers: BTreeMap::new(),
         retired,
+        stopping: watch::Sender::new(false),
     };
     for (name, store) in stores {
         delivery.spawn(name, store);
@@ -106,9 +110,18 @@ impl Delivery {
             self.client.clone(),
             store,
             waiting.clone(),
+            self.stopping.subscribe(),
         );
         let task = tokio::spawn(worker.run());
         self.workers.insert(name, Running { task, waiting });
+    }
+
+    /// Starts nothing new, and returns once what is being sent has ended and been recorded.
+    pub async fn shutdown(&mut self) {
+        self.stopping.send_replace(true);
+        for running in std::mem::take(&mut self.workers).into_values() {
+            let _ = running.task.await;
+        }
     }
 
     /// Replaces the config with `new`, or changes nothing and says why.
@@ -165,6 +178,8 @@ impl Delivery {
                 .expect("one for each destination");
             // Waited for, so that two tasks never share a destination's files.
             let counted = running.task.await.map_err(|error| error.to_string())?;
+            let labels = metrics::destination(&name);
+            self.log.metrics().remove(metrics::RETRIES_PENDING, &labels);
             self.retired.insert(name, counted);
         }
         for (name, store) in added {

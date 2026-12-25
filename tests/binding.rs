@@ -158,6 +158,7 @@ fn a_stored_record_reads_back_as_written() {
         mode: Mode::Structured,
         attributes: [("type".into(), "order.created".into())].into(),
         body: vec![0, 1, 2, b'{'],
+        trace: [("traceparent".into(), "00-a-b-01".into())].into(),
     };
     assert_eq!(Record::decode(&record.encode()).unwrap(), record);
     let empty = Record {
@@ -175,6 +176,7 @@ fn a_record_that_cannot_be_read_is_an_error() {
         mode: Mode::Binary,
         attributes: Default::default(),
         body: vec![],
+        trace: Default::default(),
     }
     .encode();
     let mut newer = good.clone();
