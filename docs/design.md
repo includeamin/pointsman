@@ -59,13 +59,13 @@ Append-only segment files.
 | anything else (redirects are not followed) | dead-letter |
 
 Waiting events move to a retry file, so one failure doesn't pin old segments. After
-`max_attempts` they are dead-lettered or dropped. A destination removed from the config has its
-pending events dead-lettered.
+`max_attempts` they are dead-lettered or dropped. Startup is refused if a destination with pending events is
+missing from the config; `--drop-removed` starts anyway and dead-letters them.
 
 ## Configuration
 
 Everything has a default. Unknown keys stop startup, `pointsman check` validates a file, and
-`${NAME}` reads the environment.
+`${NAME}` reads the environment and `${file:/path}` reads a file.
 
 ```yaml
 server:
@@ -98,6 +98,23 @@ routes:
 
 No scripting or transform plugins. Heavy extras become optional build features.
 
+## Reload
+
+`SIGHUP`, or a change to the file with `server.watch_config: true`, reloads the config.
+
+- The new file passes the same validation as `check`, then replaces the old one atomically. If
+  it is invalid, the old config stays and the failure is logged and counted. Nothing is ever
+  partly applied.
+- `server.listen` and `storage`, except `max_disk`, need a restart. A reload that changes them is
+  rejected.
+- Requests and deliveries in progress finish on the old config.
+- Accepted events keep their destinations. A changed URL or header applies to those still
+  pending, and a new destination gets only new events.
+- A reload that removes (or renames) a destination with pending events, including ones awaiting
+  retry, is rejected. To remove one, first reload without routes to it, let it drain, then reload
+  without it. The check and the swap are atomic with ingest.
+- The environment of a running process can't change, so rotate secrets with `${file:...}`.
+
 ## Implementation
 
 Rust, Tokio, hyper, rustls; a static binary with few dependencies. `/healthz`, `/readyz` and
@@ -111,13 +128,13 @@ disk errors.
 
 ## Milestones
 
-1. Config, validation, matching, `check`
+1. Config, validation, matching, `check`, with the config swappable from the start
 2. Log, crash tests, first benchmark
 3. HTTP ingest
 4. Delivery, retries, dead-letter
-5. Metrics, shutdown, Docker image
+5. Reload, metrics, shutdown, Docker image
 
-Later, if asked for: dead-letter replay, config reload, brokers, a PostgreSQL outbox source,
+Later, if asked for: dead-letter replay, brokers, a PostgreSQL outbox source,
 ordering.
 
 ## Why our own log
