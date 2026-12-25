@@ -65,7 +65,7 @@ pending events dead-lettered.
 ## Configuration
 
 Everything has a default. Unknown keys stop startup, `pointsman check` validates a file, and
-`${NAME}` reads the environment.
+`${NAME}` reads the environment and `${file:/path}` reads a file.
 
 ```yaml
 server:
@@ -98,6 +98,21 @@ routes:
 
 No scripting or transform plugins. Heavy extras become optional build features.
 
+## Reload
+
+`SIGHUP`, or a change to the file with `server.watch_config: true`, reloads the config.
+
+- The new file passes the same validation as `check`, then replaces the old one atomically. If
+  it is invalid, the old config stays and the failure is logged and counted. Nothing is ever
+  partly applied.
+- `server.listen` and `storage`, except `max_disk`, need a restart. A reload that changes them is
+  rejected.
+- Requests and deliveries in progress finish on the old config.
+- Accepted events keep their destinations. A changed URL or header applies to those still
+  pending, and a new destination gets only new events.
+- A removed destination's pending events are dead-lettered.
+- The environment of a running process can't change, so rotate secrets with `${file:...}`.
+
 ## Implementation
 
 Rust, Tokio, hyper, rustls; a static binary with few dependencies. `/healthz`, `/readyz` and
@@ -111,13 +126,13 @@ disk errors.
 
 ## Milestones
 
-1. Config, validation, matching, `check`
+1. Config, validation, matching, `check`, with the config swappable from the start
 2. Log, crash tests, first benchmark
 3. HTTP ingest
 4. Delivery, retries, dead-letter
-5. Metrics, shutdown, Docker image
+5. Reload, metrics, shutdown, Docker image
 
-Later, if asked for: dead-letter replay, config reload, brokers, a PostgreSQL outbox source,
+Later, if asked for: dead-letter replay, brokers, a PostgreSQL outbox source,
 ordering.
 
 ## Why our own log
