@@ -59,8 +59,8 @@ Append-only segment files.
 | anything else (redirects are not followed) | dead-letter |
 
 Waiting events move to a retry file, so one failure doesn't pin old segments. After
-`max_attempts` they are dead-lettered or dropped. A destination missing from the config at startup
-has its pending events dead-lettered.
+`max_attempts` they are dead-lettered or dropped. Startup is refused if a destination with pending events is
+missing from the config; `--drop-removed` starts anyway and dead-letters them.
 
 ## Configuration
 
