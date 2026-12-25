@@ -1,6 +1,12 @@
-//! pointsman: a CloudEvents router. It can check a config; it does not route yet.
+//! pointsman: a CloudEvents router. It accepts and stores events; it does not deliver yet.
 
 use std::process::ExitCode;
+use std::sync::Arc;
+
+use pointsman::config::Config;
+use pointsman::live::Live;
+use pointsman::log::{Log, Options};
+use pointsman::server::Server;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -11,21 +17,22 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["check", path] => check(path),
+        ["run", path] => run(path),
         _ => {
-            eprintln!("usage: pointsman check <config.yaml> | pointsman --version");
+            eprintln!("usage: pointsman run|check <config.yaml> | pointsman --version");
             ExitCode::from(2)
         }
     }
 }
 
+fn load(path: &str) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    pointsman::config::load(&text, &|name| std::env::var(name).ok())
+        .map_err(|problems| format!("{path}:\n{problems}"))
+}
+
 fn check(path: &str) -> ExitCode {
-    let loaded = std::fs::read_to_string(path)
-        .map_err(|error| error.to_string())
-        .and_then(|text| {
-            pointsman::config::load(&text, &|name| std::env::var(name).ok())
-                .map_err(|errors| errors.to_string())
-        });
-    match loaded {
+    match load(path) {
         Ok(config) => {
             let count =
                 |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
@@ -37,8 +44,34 @@ fn check(path: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(problems) => {
-            eprintln!("{path}:\n{problems}");
+            eprintln!("{problems}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn run(path: &str) -> ExitCode {
+    match serve(path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(problem) => {
+            eprintln!("{problem}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn serve(path: &str) -> Result<(), String> {
+    let config = load(path)?;
+    let log = Log::open(Options::new(&config.storage)).map_err(|error| error.to_string())?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let server = Server::bind(Arc::new(Live::new(config)), Arc::new(log))
+            .await
+            .map_err(|error| format!("cannot listen: {error}"))?;
+        let address = server.local_addr().map_err(|error| error.to_string())?;
+        eprintln!("warning: events are stored but not yet delivered");
+        eprintln!("listening on {address}");
+        server.run().await;
+        Ok(())
+    })
 }

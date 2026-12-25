@@ -1,3 +1,4 @@
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Command;
 
 #[test]
@@ -54,4 +55,51 @@ fn check_without_a_file_is_a_usage_error() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn run_serves_events_at_the_configured_address() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("config.yaml");
+    let config = format!(
+        "server: {{ listen: '127.0.0.1:0' }}\nstorage: {{ path: '{}' }}\ndestinations: {{ a: {{ url: 'http://a' }} }}\nroutes: [{{ match: {{}}, to: [a] }}]\n",
+        dir.path().join("data").display()
+    );
+    std::fs::write(&path, config).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pointsman"))
+        .arg("run")
+        .arg(&path)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let address = lines
+        .find_map(|line| {
+            line.unwrap()
+                .strip_prefix("listening on ")
+                .map(str::to_string)
+        })
+        .expect("never listened");
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .write_all(b"POST /events HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: 0\r\nce-specversion: 1.0\r\nce-id: 1\r\nce-source: /s\r\nce-type: t\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+}
+
+#[test]
+fn run_refuses_an_invalid_config() {
+    let path = std::env::temp_dir().join(format!("pointsman-run-bad-{}", std::process::id()));
+    std::fs::write(&path, "destinations: {}\nroutes: []\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pointsman"))
+        .arg("run")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("destination"));
 }

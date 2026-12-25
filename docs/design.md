@@ -1,6 +1,7 @@
 # pointsman design
 
-Status: **in progress**. Config, matching and the event log are built (milestones 1 and 2).
+Status: **in progress**. Config, matching, the event log and HTTP ingest
+are built (milestones 1 to 3). Nothing is delivered yet.
 
 A single binary that receives CloudEvents over HTTP, routes them by their attributes and
 delivers them. Where reliability conflicts with speed or footprint, reliability wins.
@@ -23,12 +24,14 @@ HTTP -> validate -> match -> append to log -> fsync -> 202
 
 ## Ingest
 
-CloudEvents 1.0, binary and structured mode (no batches yet). `data` is never parsed.
+`POST /events`, CloudEvents 1.0 in binary or structured (JSON) mode, no batches yet. `data` is
+never interpreted, and is stored as received.
 
 | Status | When |
 |---|---|
 | `202` | stored |
 | `400` / `401` / `413` | invalid / bad token / too large |
+| `404` / `405` / `408` | other path / not `POST` / body not sent within 30 s |
 | `422` | no route matched |
 | `429` | ingest queue full |
 | `503` | disk limit reached or shutting down |
@@ -126,7 +129,7 @@ No scripting or transform plugins. Heavy extras become optional build features.
 Rust, Tokio, hyper, rustls; a static binary with few dependencies. `/healthz`, `/readyz` and
 Prometheus `/metrics`. `SIGTERM` drains and saves cursors. Inbound TLS is left to a proxy.
 
-**Targets:** binary under 10 MB and idle memory under 20 MB (both unmeasured), and 10,000
+**Targets:** binary under 10 MB and idle memory under 20 MB, and 10,000
 durable 1 KiB events/s on one SSD.
 
 The log alone, without HTTP (`cargo bench --bench log`; 2015 iMac, internal PCIe SSD, macOS,
@@ -138,7 +141,19 @@ where each sync is a full flush to the drive; Linux is not yet measured):
 | `fsync`, p99 ms | 18 | 53 | 23 | 47 |
 | `interval`, events/s | 31,000 | 76,000 | 129,000 | 75,000 |
 
-So the durable target needs at least a couple of hundred requests in flight on this machine.
+Over HTTP on the same machine, clients and server sharing four cores, `fsync`
+(`cargo bench --bench http`):
+
+| Clients | 1 | 64 | 256 | 1024 |
+|---|---|---|---|---|
+| events/s | 69 | 3,900 | 13,000 | 26,500 |
+| p99 ms | 21 | 24 | 38 | 79 |
+
+So the durable target needs a couple of hundred requests in flight on this machine. The release
+binary is 3.2 MB and uses 2 MB of memory when idle, both before delivery and TLS are built.
+
+A burst of new connections can overflow the listen queue, which the operating system caps
+(`somaxconn`, 128 by default on macOS).
 
 **Testing:** kill under load and check nothing acknowledged is lost; corrupt segments; inject
 disk errors. Killing a process does not test power loss.
