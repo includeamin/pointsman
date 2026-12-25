@@ -72,8 +72,8 @@ Giving up, then or after `max_attempts`, means dead-lettering the event, or drop
 
 - The wait doubles from `backoff` up to `max_backoff`, then is shortened at random by up to
   half. A longer `Retry-After` is honoured, up to an hour.
-- **With the defaults, ten attempts span only two to four minutes.** A longer outage
-  dead-letters events, and nothing replays them yet.
+- With the defaults, 25 attempts span about an hour (39 to 79 minutes, with the random
+  shortening). A longer outage dead-letters events, and nothing replays them yet.
 - A waiting event moves to the destination's retry journal, so one failure doesn't pin old
   segments.
 - A dead letter is one line of JSON in `dead/<destination>.jsonl`: time, reason, attempts,
@@ -102,7 +102,7 @@ storage:
 defaults:                    # per destination, overridable
   concurrency: 32
   timeout: 5s
-  retry: { max_attempts: 10, backoff: 500ms, max_backoff: 5m }
+  retry: { max_attempts: 25, backoff: 500ms, max_backoff: 5m }
   on_failure: dead_letter    # or: drop
 destinations:
   billing: { url: "http://billing:8000/events" }

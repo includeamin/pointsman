@@ -39,10 +39,22 @@ fn a_minimal_config_gets_the_documented_defaults() {
     let billing = &config.destinations["billing"];
     assert_eq!(billing.concurrency, 32);
     assert_eq!(billing.timeout, Duration::from_secs(5));
-    assert_eq!(billing.retry.max_attempts, 10);
+    assert_eq!(billing.retry.max_attempts, 25);
     assert_eq!(billing.retry.backoff, Duration::from_millis(500));
     assert_eq!(billing.retry.max_backoff, Duration::from_secs(300));
     assert_eq!(billing.on_failure, OnFailure::DeadLetter);
+}
+
+#[test]
+fn the_default_retries_ride_out_an_outage_of_about_an_hour() {
+    let retry = ok(MINIMAL).destinations["billing"].retry;
+    let longest: Duration = (0..retry.max_attempts - 1)
+        .map(|n| (retry.backoff * (1 << n.min(20))).min(retry.max_backoff))
+        .sum();
+    // Each wait is jittered between half and all of its length.
+    let average = longest * 3 / 4;
+    let minutes = average.as_secs() / 60;
+    assert!((55..=65).contains(&minutes), "{minutes} minutes");
 }
 
 #[test]
