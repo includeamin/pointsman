@@ -11,6 +11,15 @@ keywords = ["cloudevents", "router", "events"]
 publish = false
 
 [dependencies]
+crc32c = "0.6"
 http = "1"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bench]]
+name = "log"
+harness = false

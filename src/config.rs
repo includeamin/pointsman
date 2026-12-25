@@ -192,6 +192,16 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     }
     // A destination that fails to load is still a known name to the routes.
     let names: Vec<String> = file.destinations.keys().cloned().collect();
+    // Some filesystems ignore case, so these would share a file.
+    let mut folded = std::collections::BTreeSet::new();
+    for name in &names {
+        if !folded.insert(name.to_ascii_lowercase()) {
+            check.fail(
+                &format!("destinations.{name}"),
+                "differs from another name only in case",
+            );
+        }
+    }
     let destinations: BTreeMap<_, _> = file
         .destinations
         .into_iter()

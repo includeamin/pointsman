@@ -3,4 +3,5 @@
 pub mod config;
 pub mod event;
 pub mod live;
+pub mod log;
 pub mod route;

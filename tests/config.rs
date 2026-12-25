@@ -225,3 +225,14 @@ fn credentials_in_a_url_are_refused_and_not_echoed() {
     assert!(problems.contains("headers"), "{problems}");
     assert!(!problems.contains("hunter2"), "{problems}");
 }
+
+#[test]
+fn destination_names_must_differ_by_more_than_case() {
+    // Each destination gets a file named after it, and some filesystems ignore case.
+    let text = MINIMAL.replace(
+        "destinations:\n",
+        "destinations:\n  Billing: { url: \"http://other/\" }\n",
+    );
+    let problems = errors(&text);
+    assert!(problems.contains("only in case"), "{problems}");
+}
