@@ -1,6 +1,6 @@
 # pointsman design
 
-Status: **proposed**, not implemented.
+Status: **in progress**. Config, matching and the event log are built (milestones 1 and 2).
 
 A single binary that receives CloudEvents over HTTP, routes them by their attributes and
 delivers them. Where reliability conflicts with speed or footprint, reliability wins.
@@ -44,11 +44,17 @@ CloudEvents 1.0, binary and structured mode (no batches yet). `data` is never pa
 
 Append-only segment files.
 
-- Records carry a CRC32C checksum. Concurrent writes share one `fsync` (group commit).
+- Records carry CRC32C checksums. Concurrent writes share one `fsync` (group commit).
 - A failed write or `fsync` exits the process: the data may already be lost.
-- On recovery, a torn record at the end is cut off. Corruption anywhere else stops startup.
+- The first record written after each sync is marked. On recovery, damage with no mark after it
+  is in unconfirmed writes: it is cut off, with a warning. Damage with a mark after it, in an
+  older segment, or a missing segment stops startup. So disk damage to the newest synced writes
+  is cut off too, not reported as corruption.
+- Each segment has a random salt in its checksums, so an event's contents can't pose as a record.
+- One process at a time: the directory is locked.
 - Each destination saves a cursor atomically. A segment is deleted once all cursors pass it.
-- `durability: interval` is faster, but a power failure can lose acknowledged events.
+- `durability: interval` syncs every 100 ms. It is faster, but a power failure can lose
+  acknowledged events.
 
 ## Delivery
 
@@ -120,11 +126,22 @@ No scripting or transform plugins. Heavy extras become optional build features.
 Rust, Tokio, hyper, rustls; a static binary with few dependencies. `/healthz`, `/readyz` and
 Prometheus `/metrics`. `SIGTERM` drains and saves cursors. Inbound TLS is left to a proxy.
 
-**Targets (unmeasured):** binary under 10 MB, idle memory under 20 MB, 10,000 durable 1 KiB
-events/s on one SSD.
+**Targets:** binary under 10 MB and idle memory under 20 MB (both unmeasured), and 10,000
+durable 1 KiB events/s on one SSD.
+
+The log alone, without HTTP (`cargo bench --bench log`; 2015 iMac, internal PCIe SSD, macOS,
+where each sync is a full flush to the drive; Linux is not yet measured):
+
+| Concurrent writers | 1 | 32 | 256 | 1024 |
+|---|---|---|---|---|
+| `fsync`, events/s | 80 | 1,900 | 17,200 | 41,000 |
+| `fsync`, p99 ms | 18 | 53 | 23 | 47 |
+| `interval`, events/s | 31,000 | 76,000 | 129,000 | 75,000 |
+
+So the durable target needs at least a couple of hundred requests in flight on this machine.
 
 **Testing:** kill under load and check nothing acknowledged is lost; corrupt segments; inject
-disk errors.
+disk errors. Killing a process does not test power loss.
 
 ## Milestones
 

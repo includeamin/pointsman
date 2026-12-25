@@ -3,7 +3,8 @@
 A small, config-driven [CloudEvents](https://cloudevents.io) router in a single binary: no
 Kubernetes, no sidecar.
 
-> **Status: early.** Nothing is routed yet. What works is checking a config:
+> **Status: early.** Nothing is received or delivered yet. The on-disk event log is written but
+> not connected to anything. What you can run is the config check:
 > `cargo run -- check pointsman.example.yaml` (with `INGEST_TOKEN` and `AUDIT_TOKEN` set).
 
 A pointsman is the person who switches the rail points to send each train down the right track.
@@ -23,7 +24,7 @@ A sketch of the configuration (see [pointsman.example.yaml](pointsman.example.ya
 ```yaml
 routes:
   - match: { type: "order.*", source: "/shop" }
-    to: http://billing:8000/events
+    to: [billing]
 ```
 
 ## Later, only if asked for
