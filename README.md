@@ -1,5 +1,7 @@
 # pointsman
 
+Part of [marshalyard](https://github.com/marshalyard), a small modular serverless platform.
+
 A small, config-driven [CloudEvents](https://cloudevents.io) router in a single binary: no
 Kubernetes, no sidecar.
 
