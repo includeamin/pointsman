@@ -1,7 +1,6 @@
 # pointsman design
 
-Status: **in progress**. Milestones 1 to 4 are built: events are received,
-stored and delivered. Of milestone 5, everything but the image is built.
+Status: **in progress**. Milestones 1 to 5 are built. Nothing has been released.
 
 A single binary that receives CloudEvents over HTTP, routes them by their attributes and
 delivers them. Where reliability conflicts with speed or footprint, reliability wins.
@@ -167,6 +166,10 @@ once it has read the same for a second.
 
 Rust, Tokio, hyper, rustls; a static binary with few dependencies. Inbound TLS is left to a
 proxy.
+
+The container image holds the binary, built against musl, on a base with only certificates and a
+user. It runs without root, is about 9 MB on `x86_64` and uses about 3 MB of memory when idle.
+CI builds and tests it on `x86_64` and `aarch64`. Its throughput is not measured.
 
 **Targets:** binary under 10 MB and idle memory under 20 MB, and 10,000
 durable 1 KiB events/s on one SSD.

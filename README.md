@@ -6,7 +6,7 @@ A small, config-driven [CloudEvents](https://cloudevents.io) router in a single 
 Kubernetes, no sidecar.
 
 > **Status: early.** Events are received, stored and delivered, but there is no release or
-> container image yet, and it has not run in production anywhere.
+> published image yet, and it has not run in production anywhere.
 
 ```sh
 export INGEST_TOKEN=secret AUDIT_TOKEN=secret
@@ -18,6 +18,24 @@ curl -i http://localhost:8080/events \
   -H 'ce-specversion: 1.0' -H 'ce-id: 1' -H 'ce-source: /shop' -H 'ce-type: order.created' \
   -H 'content-type: application/json' -d '{"total": 5}'
 ```
+
+## Run it in a container
+
+```sh
+docker build -t pointsman .
+docker run -p 8080:8080 --stop-timeout 30 \
+  -v "$PWD/my-config.yaml:/etc/pointsman/config.yaml:ro" \
+  -v pointsman-data:/var/lib/pointsman \
+  pointsman
+```
+
+- Keep `storage.path` at its default, `/var/lib/pointsman`, and mount a volume there, or events
+  are lost with the container.
+- It runs as user 65532, which must be able to read the config file.
+- Pass the variables your config names with `-e`.
+- Stopping can take 25 seconds, so allow more than Docker's default of 10.
+- Reload with `docker kill -s HUP <container>`. For `watch_config`, mount the config's directory
+  rather than the file, so that a replaced file is seen.
 
 A pointsman is the person who switches the rail points to send each train down the right track.
 
